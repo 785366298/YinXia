@@ -20,14 +20,15 @@ const (
 
 type Protection struct{ Exe, KeyDir string }
 type Entry struct {
-	Path     string
-	Dir      bool
-	Action   Direction
-	problem  error
-	parent   *Entry
-	children []*Entry
-	info     os.FileInfo
-	head     header
+	Path       string
+	Dir        bool
+	Action     Direction
+	problem    error
+	parent     *Entry
+	children   []*Entry
+	info       os.FileInfo
+	parentInfo os.FileInfo // retained for selections through different parent aliases
+	head       header
 }
 type Batch struct {
 	entries               []*Entry // children before parents
@@ -46,6 +47,14 @@ func (b *Batch) choice() (Direction, bool) {
 var errLink = errors.New("拒绝符号链接和重解析点")
 var changed = errors.New("扫描后内容、文件身份或目录结构已变化，已停止处理此项")
 var errProtected = errors.New("拒绝处理程序自身或密钥存放目录")
+
+// A later scan has no recovery history. A reserved name alone cannot prove
+// that a file has been restored or that its contents are damaged.
+const checkRestoredFile = "请先保留副本，核对恢复清单和内容，确认后换普通名再转换。"
+const legacyHint = "若这是旧版改短名后解密成功的文件，内容已恢复。" + checkRestoredFile
+
+var errStageName = errors.New("此名称保留给暂存文件，来源不明请另行核实。" + legacyHint)
+var errCipherLikeName = errors.New("名称像密文，但未识别到密文头。" + legacyHint)
 
 func checkPath(path string) error {
 	var parts []string
@@ -102,19 +111,14 @@ func (p Protection) reject(path string, st os.FileInfo) bool {
 
 // os.SameFile compares volume and file identity. Hard links share both, so
 // require the same on-disk leaf spelling and the same parent directory too.
-type selection struct {
-	entry  *Entry
-	parent os.FileInfo
-}
-
 type selectionIndex struct {
-	all, roots map[string][]selection
+	all, roots map[string][]*Entry
 }
 
 func (index *selectionIndex) match(e *Entry, diskName string, parent os.FileInfo) *Entry {
 	if index.all == nil {
-		index.all = make(map[string][]selection)
-		index.roots = make(map[string][]selection)
+		index.all = make(map[string][]*Entry)
+		index.roots = make(map[string][]*Entry)
 	}
 	// A child can overlap a previously selected root through a drive alias.
 	// Two directory enumerations never need a pairwise comparison.
@@ -123,14 +127,14 @@ func (index *selectionIndex) match(e *Entry, diskName string, parent os.FileInfo
 		candidates = index.all[diskName]
 	}
 	for _, prior := range candidates {
-		if os.SameFile(prior.entry.info, e.info) && os.SameFile(prior.parent, parent) {
-			return prior.entry
+		if os.SameFile(prior.info, e.info) && os.SameFile(prior.parentInfo, parent) {
+			return prior
 		}
 	}
-	item := selection{e, parent}
-	index.all[diskName] = append(index.all[diskName], item)
+	e.parentInfo = parent
+	index.all[diskName] = append(index.all[diskName], e)
 	if e.parent == nil {
-		index.roots[diskName] = append(index.roots[diskName], item)
+		index.roots[diskName] = append(index.roots[diskName], e)
 	}
 	return nil
 }
@@ -231,7 +235,7 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 			}
 		}
 		if stageName(filepath.Base(path)) {
-			e.problem = errors.New("暂存文件不参与转换，请核实来源")
+			e.problem = errStageName
 			return
 		}
 		if protect.reject(path, st) {
@@ -325,7 +329,7 @@ func (e *Entry) inspect() error {
 		}
 	}
 	if reservedCipherName(base, false) {
-		return malformed
+		return errCipherLikeName
 	}
 	if st.Size() > maxSize {
 		return errors.New("超过单文件 10 GiB 上限")
@@ -349,17 +353,84 @@ type job struct {
 	target         string
 	problem        error
 	conflict       bool
+	recoveryGroup  int // one-based, zero when the recovery name is unique
 	parentConflict bool
 }
 type Plan struct {
-	jobs        []*job
-	Conflicts   []string
-	action      Direction
-	key         *Key
-	fingerprint string
+	jobs           []*job
+	Conflicts      []string
+	recoveryGroups int
+	action         Direction
+	key            *Key
+	fingerprint    string
 }
 
 func folded(path string) string { return strings.ToUpper(filepath.Clean(path)) }
+
+// During a directory walk each parent has its own namespace. For individually
+// selected roots, compare parent identities even when paths use aliases.
+type recoveryKey struct {
+	parent *Entry
+	name   string
+}
+
+type recoveryIndex map[recoveryKey][]*job
+
+func (index recoveryIndex) add(p *Plan, j *job, name string) {
+	key := recoveryKey{j.parent, folded(name)}
+	for _, first := range index[key] {
+		if j.parent == nil && filepath.Dir(first.Path) != filepath.Dir(j.Path) && !os.SameFile(first.parentInfo, j.parentInfo) {
+			continue
+		}
+		if first.recoveryGroup == 0 {
+			p.recoveryGroups++
+			first.recoveryGroup = p.recoveryGroups
+			first.conflict = true
+		}
+		j.recoveryGroup = first.recoveryGroup
+		j.conflict = true
+		return
+	}
+	index[key] = append(index[key], j)
+}
+
+type conflictPrompt struct {
+	title, heading, advice, list string
+}
+
+func (p *Plan) conflictPrompt() conflictPrompt {
+	if p.recoveryGroups == 0 {
+		return conflictPrompt{
+			title:   "发现同名目标",
+			heading: fmt.Sprintf("有 %d 项可能重名", len(p.Conflicts)),
+			advice:  "已有文件和文件夹不会被覆盖。可跳过冲突项，或取消整批。",
+			list:    strings.Join(p.Conflicts, "\r\n"),
+		}
+	}
+	groups := make([][]string, p.recoveryGroups+1)
+	for _, j := range p.jobs {
+		if n := j.recoveryGroup; n != 0 {
+			groups[n] = append(groups[n], j.Path)
+		} else if j.conflict {
+			groups[0] = append(groups[0], j.target)
+		}
+	}
+	var lines []string
+	for i := 1; i < len(groups); i++ {
+		lines = append(lines, fmt.Sprintf("第 %d 组", i))
+		lines = append(lines, groups[i]...)
+	}
+	if len(groups[0]) > 0 {
+		lines = append(lines, "其他同名目标")
+		lines = append(lines, groups[0]...)
+	}
+	return conflictPrompt{
+		title:   "加密前发现恢复名冲突",
+		heading: fmt.Sprintf("有 %d 组名称仅大小写不同", p.recoveryGroups),
+		advice:  "同组项目无法一起原地恢复。请放到不同文件夹分开处理。",
+		list:    strings.Join(lines, "\r\n"),
+	}
+}
 
 type directoryIndex map[string]map[string]bool
 
@@ -395,6 +466,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 	}
 	plan := &Plan{action: action, key: k, fingerprint: k.fingerprint()}
 	targets := map[string]*job{}
+	recoveries := recoveryIndex{}
 	proposed := map[string]bool{}
 	index := directoryIndex{}
 	for _, e := range b.entries {
@@ -427,7 +499,11 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 				proposed[folded(path)] = true
 				name = s
 			}
-			name, j.problem = k.encodeName(name, e.Dir)
+			recoveryName := name
+			name, j.problem = k.encodeName(recoveryName, e.Dir)
+			if j.problem == nil {
+				recoveries.add(plan, j, recoveryName)
+			}
 		} else {
 			if !e.Dir {
 				name = e.head.token
@@ -448,7 +524,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 		if previous != nil {
 			previous.conflict = true
 		}
-		j.conflict = exists || previous != nil
+		j.conflict = j.conflict || exists || previous != nil
 		targets[key] = j
 	}
 	// A folder that the user chose to skip must retain all its contents.
@@ -461,7 +537,9 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 		if parent := byEntry[j.parent]; parent != nil {
 			j.parentConflict = parent.conflict || parent.parentConflict
 		}
-		if j.conflict {
+		if j.recoveryGroup != 0 {
+			plan.Conflicts = append(plan.Conflicts, j.Path)
+		} else if j.conflict {
 			plan.Conflicts = append(plan.Conflicts, j.target)
 		}
 		if j.target != "" && proposed[folded(j.target)] {

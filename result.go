@@ -54,11 +54,16 @@ func canceledOnly(err error) bool {
 func (r Result) line() string {
 	line := fmt.Sprintf("【%s】%s", r.Status, r.Path)
 	if r.Status == Success {
-		return line + "  →  " + filepath.Base(r.Target)
+		name := filepath.Base(r.Target)
+		line += "  →  " + name
+		if r.Plaintext && (reservedCipherName(name, false) || stageName(name)) {
+			line += "　旧版改短名文件，内容已恢复。" + checkRestoredFile
+		}
+		return line
 	}
 	line += "　" + strings.ReplaceAll(r.Detail, "\n", "。")
 	if !r.Published {
-		return line + "　结果未发布"
+		return line + "　本次结果未发布"
 	}
 	state := "请核实"
 	switch {

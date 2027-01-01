@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,6 +38,155 @@ func TestV100Compatibility(t *testing.T) {
 		if path != filepath.Join(dir, "旧相册", "合成.txt") || string(read(t, path)) != "YinXia\x00兼容样本\n" {
 			t.Fatal(path)
 		}
+	}
+}
+
+// Compatibility fixture captured with the unmodified v1.0.1 converter.
+// The synthetic key contains bytes 00..1f, with 8/8/2-byte file chunks.
+func TestV101Compatibility(t *testing.T) {
+	const folder = "yx-IRc8Lu54MXcvYHBfnRtzq5NN7IYQRL0dvJfpHbSODOSNMfOKVw"
+	const file = "yx-m-qEALv-DhMhylz_50NV7Q2Iss3FP8BiT_zpexS2ijzC7miG.yinxia"
+	const data = "WUlOWElBDQoBfW/ayJzM6aA0pP5LsIN/2gAAAAgAAAAAAAAAEjp5eC1tLXFFQUx2LURoTWh5bHpfNTBOVjdRMklzczNGUDhCaVRfenBleFMyaWp6QzdtaUcueWlueGlhy7qPWV0wMoRXrL29C6mD87DxCKVO+L70kFIg6LMX3B5f9ZdUq7+GnHVFiALQ69i8ii6QvEC9AP1o7kxDAYB/ZN2Y"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "样本集\r\nMemo.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "样本集", "Memo.txt") || string(read(t, path)) != "v101\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
+// Simulate names accepted by the v1.0.0 shortening dialog using the unchanged
+// v1 format directly. Current preflight must still reject new uses of them.
+func TestLegacyShortFileRescan(t *testing.T) {
+	for _, tc := range []struct{ kind, name, hint string }{
+		{"cipher-like", "yx-" + strings.Repeat("a", 32) + ".YiNxIa", "密文头"},
+		{"stage-like", ".yinxia-tmp-oldfile", "暂存"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			k := newKey()
+			root := filepath.Join(t.TempDir(), "恢复目录")
+			if validateShortName(tc.name, false) == nil {
+				t.Fatal("new short name accepted", tc.name)
+			}
+			token, err := k.encodeName(tc.name, false)
+			if err != nil || k.decodeLines(token) != tc.name {
+				t.Fatal(tc.name, err)
+			}
+			data := []byte("旧文件\x00合成样本")
+			h, err := makeHeader(int64(len(data)), 8, token)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var enc bytes.Buffer
+			if err := h.blocks(t.Context(), k, true, bytes.NewReader(data), &enc, nil); err != nil {
+				t.Fatal(err)
+			}
+			path := sample(t, filepath.Join(root, token), enc.Bytes())
+			got := run(t, prepare(t, scan(t, path), k, Decrypt, nil), k, Options{}, Summary{OK: 1})[0]
+			plain := filepath.Join(root, tc.name)
+			if got.Target != plain || !bytes.Equal(read(t, plain), data) {
+				t.Fatal(got)
+			}
+			b := scan(t, root)
+			if len(b.entries) != 2 || b.Plain != 0 || b.Cipher != 0 || b.PlainDirs != 1 {
+				t.Fatal(b)
+			}
+			e := b.entries[0]
+			if e.Path != plain || e.Action != 0 || e.problem == nil || e.problem == malformed {
+				t.Fatal(e.Path, e.Action, e.problem)
+			}
+			log := run(t, prepare(t, b, k, Encrypt, nil), k, Options{}, Summary{Skipped: 2})
+			line := log[0].line()
+			for _, text := range []string{tc.hint, "若", "旧版", "改短名", "内容已恢复", "副本", "清单", "普通名", "再转换"} {
+				if !strings.Contains(line, text) {
+					t.Fatal(line)
+				}
+			}
+			if strings.Contains(line, "损坏") || strings.Contains(line, "密钥不匹配") ||
+				!strings.Contains(got.line(), "内容已恢复") || !strings.Contains(got.line(), "普通名") {
+				t.Fatal(line, got.line())
+			}
+			if tc.kind == "stage-like" && !strings.Contains(line, "来源不明") {
+				t.Fatal(line)
+			}
+			list, err := os.ReadDir(root)
+			if err != nil || len(list) != 1 || list[0].Name() != tc.name || !bytes.Equal(read(t, plain), data) {
+				t.Fatal(list, err)
+			}
+			ordinary := filepath.Join(root, "核对后的文件.txt")
+			if err := os.Rename(plain, ordinary); err != nil {
+				t.Fatal(err)
+			}
+			auto(t, k, ordinary, 1, 0)
+			auto(t, k, only(t, root), 1, 0)
+			if only(t, root) != ordinary || !bytes.Equal(read(t, ordinary), data) {
+				t.Fatal(ordinary)
+			}
+		})
+	}
+}
+
+func TestReservedFileScanGuards(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	original := sample(t, filepath.Join(dir, "ordinary"), []byte("data"))
+	auto(t, k, original, 1, 0)
+	path := filepath.Join(dir, "yx-"+strings.Repeat("a", 32)+".YiNxIa")
+	if err := os.Rename(only(t, dir), path); err != nil {
+		t.Fatal(err)
+	}
+	raw := read(t, path)
+	// A recognizable header still takes priority over a cipher-like name.
+	for _, offset := range []int{0, 8} {
+		bad := bytes.Clone(raw)
+		bad[offset] ^= 1
+		sample(t, path, bad)
+		b := scan(t, path)
+		if b.entries[0].problem != malformed {
+			t.Fatal(b.entries[0].problem)
+		}
+		run(t, prepare(t, b, k, Decrypt, nil), k, Options{}, Summary{Failed: 1})
+		if !bytes.Equal(read(t, path), bad) {
+			t.Fatal("damaged file changed")
+		}
+	}
+	sample(t, path, raw)
+	auto(t, k, path, 1, 0)
+	if only(t, dir) != original || string(read(t, original)) != "data" {
+		t.Fatal("valid ciphertext not restored")
+	}
+
+	// A stage must not be opened for conversion even if it contains a full ciphertext.
+	stage, err := os.CreateTemp(dir, ".yinxia-tmp-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stage.Write(raw); err != nil {
+		stage.Close()
+		t.Fatal(err)
+	}
+	if err := stage.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b := scan(t, stage.Name())
+	if b.Cipher != 0 || b.Plain != 0 || b.entries[0].problem != errStageName {
+		t.Fatal(b)
+	}
+	r := run(t, prepare(t, b, k, Decrypt, nil), k, Options{}, Summary{Skipped: 1})[0]
+	if !strings.Contains(r.Detail, "来源不明请另行核实") || !bytes.Equal(read(t, stage.Name()), raw) {
+		t.Fatal(r)
 	}
 }
 

@@ -47,12 +47,16 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			r.Status, r.Detail = Skipped, "已取消"
 		case j.parentConflict:
 			r.Status, r.Detail = Skipped, "所在文件夹重名，保留全部内容"
+		case j.problem == errStageName || j.problem == errCipherLikeName:
+			r.Status, r.Detail = Skipped, j.problem.Error()
 		case j.problem != nil:
 			err = j.problem
+		case j.recoveryGroup != 0:
+			r.Status, r.Detail = Skipped, fmt.Sprintf("恢复名冲突（第 %d 组），请分开处理", j.recoveryGroup)
 		case j.conflict:
 			r.Status, r.Detail = Skipped, "目标重名，未覆盖："+j.target
 		case blocked[j.Entry]:
-			r.Status, r.Detail = Skipped, "内部有失败或冲突，保留文件夹原名"
+			r.Status, r.Detail = Skipped, "内部有失败、冲突或保留名称，保留文件夹原名"
 		case j.Action != p.action:
 			r.Status, r.Detail = Skipped, "与本次转换方向不同"
 		case j.Dir:
@@ -68,7 +72,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		} else if err != nil {
 			r.Status, r.Detail = Failure, err.Error()
 		}
-		if r.Status == Failure || j.conflict || blocked[j.Entry] {
+		if r.Status == Failure || j.problem != nil || j.conflict || blocked[j.Entry] {
 			blocked[j.parent] = true
 		}
 		switch r.Status {

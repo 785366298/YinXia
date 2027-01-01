@@ -298,8 +298,9 @@ func processBatch(ctx context.Context, q *uiQueue, h uintptr, k *Key, protect Pr
 		}
 	}
 	if len(p.Conflicts) > 0 {
+		prompt := p.conflictPrompt()
 		var skip bool
-		if err := q.ask(ctx, func() { skip = skipConflicts(p.Conflicts) }); err != nil {
+		if err := q.ask(ctx, func() { skip = skipConflicts(prompt) }); err != nil {
 			return "", err
 		}
 		if !skip {

@@ -5,7 +5,6 @@ package main
 import (
 	"fmt"
 	"path/filepath"
-	"strings"
 	"unsafe"
 )
 
@@ -182,11 +181,11 @@ func chooseDirection(b *Batch) Direction {
 	d.show(cancel)
 	return choice
 }
-func skipConflicts(paths []string) bool {
-	d := newDialog("发现同名目标", 660, 342)
-	d.label(fmt.Sprintf("有 %d 项可能重名", len(paths)), 24, 16, 610, 38, heading, ink)
-	d.label("已有文件和文件夹不会被覆盖。可跳过冲突项，或取消整批。", 24, 60, 610, 28, regular, muted)
-	list := d.edit(strings.Join(paths, "\r\n"), multiline|readOnly, 24, 100, 612, 158)
+func skipConflicts(prompt conflictPrompt) bool {
+	d := newDialog(prompt.title, 660, 342)
+	d.label(prompt.heading, 24, 16, 610, 38, heading, ink)
+	d.label(prompt.advice, 24, 60, 610, 28, regular, muted)
+	list := d.edit(prompt.list, multiline|readOnly, 24, 100, 612, 158)
 	d.buttons("跳过冲突并继续", "取消整批")
 	return d.show(list)
 }
