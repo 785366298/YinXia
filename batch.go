@@ -1,0 +1,392 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type Direction uint8
+
+const (
+	Encrypt Direction = iota + 1
+	Decrypt
+)
+
+type Protection struct{ Exe, KeyDir string }
+type Entry struct {
+	Path     string
+	Dir      bool
+	Action   Direction
+	problem  error
+	parent   *Entry
+	children []*Entry
+	info     os.FileInfo
+	head     header
+}
+type Batch struct {
+	entries               []*Entry // children before parents
+	Plain, Cipher         int
+	PlainDirs, CipherDirs int
+}
+
+func (b *Batch) choice() (Direction, bool) {
+	p, c := b.Plain+b.PlainDirs, b.Cipher+b.CipherDirs
+	if p == 0 && c > 0 {
+		return Decrypt, false
+	}
+	return Encrypt, p > 0 && c > 0
+}
+
+var errLink = errors.New("拒绝符号链接和重解析点")
+var changed = errors.New("扫描后内容、文件身份或目录结构已变化，已停止处理此项")
+var errProtected = errors.New("拒绝处理程序自身或密钥存放目录")
+
+func checkPath(path string) error {
+	var parts []string
+	for {
+		parts = append(parts, path)
+		if filepath.Dir(path) == path {
+			break
+		}
+		path = filepath.Dir(path)
+	}
+	for i := len(parts) - 1; i >= 0; i-- {
+		st, err := os.Lstat(parts[i])
+		if err != nil {
+			return err
+		}
+		if reparse(st) {
+			return errLink
+		}
+	}
+	return nil
+}
+
+func sameOrInside(path, dir string) bool {
+	if dir == "" {
+		return false
+	}
+	dir = filepath.Clean(dir)
+	return strings.EqualFold(path, dir) || strings.HasPrefix(strings.ToUpper(path), strings.ToUpper(dir+string(filepath.Separator)))
+}
+
+func (p Protection) reject(path string, st os.FileInfo) bool {
+	if strings.EqualFold(p.Exe, path) || sameOrInside(path, p.KeyDir) {
+		return true
+	}
+	if p.Exe != "" && !st.IsDir() {
+		if exe, err := os.Stat(p.Exe); err == nil && os.SameFile(st, exe) {
+			return true
+		}
+	}
+	if p.KeyDir != "" {
+		if dir, err := os.Stat(p.KeyDir); err == nil {
+			for parent := path; ; parent = filepath.Dir(parent) {
+				if info, e := os.Stat(parent); e == nil && os.SameFile(dir, info) {
+					return true
+				}
+				if parent == filepath.Dir(parent) {
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
+func collect(ctx context.Context, paths []string, protect Protection) (*Batch, error) {
+	roots := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if strings.TrimSpace(path) == "" {
+			return nil, errors.New("没有可用的路径")
+		}
+		root, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, root)
+	}
+	sort.SliceStable(roots, func(i, j int) bool { return len(roots[i]) < len(roots[j]) })
+	b := new(Batch)
+	seen := map[string]bool{}
+	var scan func(string, *Entry)
+	scan = func(path string, parent *Entry) {
+		if ctx.Err() != nil || seen[path] {
+			return
+		}
+		seen[path] = true
+		e := &Entry{Path: path, parent: parent}
+		if parent != nil {
+			parent.children = append(parent.children, e)
+		}
+		defer func() { b.entries = append(b.entries, e) }()
+		if parent == nil {
+			if filepath.Dir(path) == path || !safeRoot(path) {
+				e.problem = errors.New("不支持盘符根目录或特殊设备路径")
+				return
+			}
+			if e.problem = checkPath(path); e.problem != nil {
+				return
+			}
+		}
+		st, err := os.Lstat(path)
+		if err != nil {
+			e.problem = err
+			return
+		}
+		if reparse(st) {
+			e.problem = errLink
+			return
+		}
+		e.info = st
+		e.Dir = st.IsDir()
+		if strings.HasPrefix(filepath.Base(path), ".yinxia-tmp-") {
+			e.problem = errors.New("暂存文件不参与转换，请核实来源")
+			return
+		}
+		if protect.reject(path, st) {
+			e.problem = errProtected
+			return
+		}
+		if e.Dir {
+			if !os.SameFile(st, st) {
+				e.problem = changed
+				return
+			} // pin identity on Windows
+			e.Action = Encrypt
+			if looksEncoded(filepath.Base(path)) {
+				e.Action = Decrypt
+				b.CipherDirs++
+			} else {
+				b.PlainDirs++
+			}
+			children, err := os.ReadDir(path)
+			if err != nil {
+				e.problem = err
+				return
+			}
+			for _, child := range children {
+				if ctx.Err() != nil {
+					return
+				}
+				scan(filepath.Join(path, child.Name()), e)
+			}
+			return
+		}
+		if !st.Mode().IsRegular() {
+			e.problem = errors.New("仅支持普通文件和文件夹")
+			return
+		}
+		if e.problem = e.inspect(); e.problem == nil {
+			if e.Action == Decrypt {
+				b.Cipher++
+			} else {
+				b.Plain++
+			}
+		}
+	}
+	for _, path := range roots {
+		scan(path, nil)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (e *Entry) inspect() error {
+	f, err := os.Open(e.Path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(e.info, st) || !st.Mode().IsRegular() {
+		return changed
+	}
+	e.info = st
+	var first [len(magic)]byte
+	n, err := io.ReadFull(f, first[:])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		return err
+	}
+	if string(first[:n]) == magic {
+		e.Action = Decrypt
+		if _, err = f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if e.head, err = readHeader(f); err != nil {
+			return err
+		}
+		if e.head.diskSize() != st.Size() {
+			return malformed
+		}
+		return nil
+	}
+	// Fail closed when a damaged or truncated encrypted file lost its magic.
+	base := filepath.Base(e.Path)
+	if n == len(magic) && almostMagic(first) && st.Size() >= headerSize {
+		// A renamed ciphertext may have lost its marker in a one-byte edit.
+		var rest [headerSize - len(magic)]byte
+		if _, err := io.ReadFull(f, rest[:]); err != nil {
+			return err
+		}
+		if rest[0] == formatVersion && rest[len(rest)-1] > 0 {
+			return malformed
+		}
+	}
+	if looksEncoded(base) && strings.HasSuffix(strings.ToLower(base), suffix) {
+		return malformed
+	}
+	if st.Size() > maxSize {
+		return errors.New("超过单文件 10 GiB 上限")
+	}
+	e.Action = Encrypt
+	return nil
+}
+
+func (b *Batch) longNames() []*Entry {
+	var list []*Entry
+	for _, e := range b.entries {
+		if e.problem == nil && e.Action == Encrypt && len(filepath.Base(e.Path)) > limit(e.Dir) {
+			list = append(list, e)
+		}
+	}
+	return list
+}
+
+type job struct {
+	*Entry
+	target         string
+	problem        error
+	conflict       bool
+	parentConflict bool
+}
+type Plan struct {
+	jobs        []*job
+	Conflicts   []string
+	action      Direction
+	key         *Key
+	fingerprint string
+}
+
+func folded(path string) string { return strings.ToUpper(filepath.Clean(path)) }
+
+type directoryIndex map[string]map[string]bool
+
+func (index directoryIndex) exists(path string) (bool, error) {
+	parent := filepath.Dir(path)
+	if _, ok := index[parent]; !ok {
+		names, err := os.ReadDir(parent)
+		if err != nil {
+			return false, err
+		}
+		index[parent] = make(map[string]bool, len(names))
+		for _, n := range names {
+			index[parent][folded(n.Name())] = true
+		}
+	}
+	if index[parent][folded(filepath.Base(path))] {
+		return true, nil
+	}
+	_, err := os.Lstat(path) // includes short name aliases on Windows
+	if err == nil {
+		return true, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+// Validate all proposed recovery names without touching their source paths.
+func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map[string]string) (*Plan, error) {
+	if k == nil || action != Encrypt && action != Decrypt {
+		return nil, errors.New("请先设置密钥并选择转换方向")
+	}
+	plan := &Plan{action: action, key: k, fingerprint: k.fingerprint()}
+	targets := map[string]*job{}
+	proposed := map[string]bool{}
+	index := directoryIndex{}
+	for _, e := range b.entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		j := &job{Entry: e, problem: e.problem}
+		plan.jobs = append(plan.jobs, j)
+		if j.problem != nil || e.Action != action {
+			continue
+		}
+		name := filepath.Base(e.Path)
+		if action == Encrypt {
+			if len(name) > limit(e.Dir) {
+				s, ok := short[e.Path]
+				if !ok {
+					return nil, fmt.Errorf("需要改短名称：%s", e.Path)
+				}
+				if err := validateName(s, e.Dir); err != nil {
+					return nil, fmt.Errorf("%s：%w", e.Path, err)
+				}
+				path := sibling(e.Path, s)
+				exists, err := index.exists(path)
+				if err != nil {
+					return nil, err
+				}
+				if exists || proposed[folded(path)] {
+					return nil, fmt.Errorf("新名称与已有或计划名称冲突：%s", path)
+				}
+				proposed[folded(path)] = true
+				name = s
+			}
+			name, j.problem = k.encodeName(name, e.Dir)
+		} else {
+			if !e.Dir {
+				name = e.head.token
+			}
+			name, j.problem = k.decodeName(name, e.Dir)
+		}
+		if j.problem != nil {
+			continue
+		}
+		j.target = sibling(e.Path, name)
+		key := folded(j.target)
+		exists, err := index.exists(j.target)
+		if err != nil {
+			j.problem = err
+			continue
+		}
+		previous := targets[key]
+		if previous != nil {
+			previous.conflict = true
+		}
+		j.conflict = exists || previous != nil
+		targets[key] = j
+	}
+	// A folder that the user chose to skip must retain all its contents.
+	byEntry := make(map[*Entry]*job, len(plan.jobs))
+	for _, j := range plan.jobs {
+		byEntry[j.Entry] = j
+	}
+	for i := len(plan.jobs) - 1; i >= 0; i-- {
+		j := plan.jobs[i]
+		if parent := byEntry[j.parent]; parent != nil {
+			j.parentConflict = parent.conflict || parent.parentConflict
+		}
+		if j.conflict {
+			plan.Conflicts = append(plan.Conflicts, j.target)
+		}
+		if j.target != "" && proposed[folded(j.target)] {
+			return nil, fmt.Errorf("与计划名称冲突：%s", j.target)
+		}
+	}
+	return plan, nil
+}
