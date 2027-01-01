@@ -11,18 +11,6 @@ import (
 	"path/filepath"
 )
 
-type Status string
-
-const (
-	Success Status = "成功"
-	Failure Status = "失败"
-	Skipped Status = "跳过"
-)
-
-type Result struct {
-	Status               Status
-	Path, Target, Detail string
-}
 type Summary struct{ OK, Failed, Skipped int }
 
 func (s Summary) String() string {
@@ -52,7 +40,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 	blocked := map[*Entry]bool{}
 	renamed := map[*Entry]string{}
 	process := func(j *job) {
-		r := Result{Path: j.Path, Target: j.target}
+		r := Result{Path: j.Path, Plaintext: !j.Dir && j.Action == Decrypt, Verification: Unverified, Withdrawal: NoWithdrawal}
 		var err error
 		switch {
 		case ctx.Err() != nil:
@@ -69,10 +57,13 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			r.Status, r.Detail = Skipped, "与本次转换方向不同"
 		case j.Dir:
 			err = j.moveDirectory(ctx, renamed)
+			if err == nil {
+				r.Published, r.Target = true, j.target
+			}
 		default:
-			err = j.convert(ctx, k, opt)
+			err = j.convert(ctx, k, opt, &r)
 		}
-		if errors.Is(err, context.Canceled) {
+		if canceledOnly(err) {
 			r.Status, r.Detail = Skipped, "已取消，源文件保留"
 		} else if err != nil {
 			r.Status, r.Detail = Failure, err.Error()
@@ -149,7 +140,7 @@ func (j *job) moveDirectory(ctx context.Context, renamed map[*Entry]string) erro
 	return moveNew(j.Path, j.target, true)
 }
 
-func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
+func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result) (ret error) {
 	if err := checkPath(j.Path); err != nil {
 		return err
 	}
@@ -183,32 +174,7 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
 	if err != nil {
 		return err
 	}
-	published := false
-	initial, err := tmp.Stat()
-	defer func() {
-		tmp.Close()
-		if published {
-			return
-		}
-		// Never unlink another program's replacement at the temporary path.
-		now, er := os.Lstat(tmp.Name())
-		if errors.Is(er, os.ErrNotExist) {
-			return
-		}
-		if er == nil {
-			if initial == nil || !os.SameFile(initial, now) || reparse(now) {
-				er = changed
-			} else {
-				er = os.Remove(tmp.Name())
-			}
-		}
-		if er != nil {
-			ret = fmt.Errorf("%v。无法清理暂存文件 %s：%w", ret, tmp.Name(), er)
-		}
-	}()
-	if err != nil {
-		return err
-	}
+	defer tmp.cleanup(&ret)
 	digest := sha256.New()
 	if err = h.blocks(ctx, k, enc, in, io.MultiWriter(tmp, digest), opt.Progress); err != nil {
 		return err
@@ -216,9 +182,9 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
 	if err = tmp.Sync(); err != nil {
 		return err
 	}
-	encrypted, plain := in, tmp
+	encrypted, plain := in, tmp.File
 	if enc {
-		encrypted, plain = tmp, in
+		encrypted, plain = tmp.File, in
 	}
 	if err = verifyPair(ctx, k, encrypted, plain, h); err != nil {
 		return fmt.Errorf("落盘校验失败：%w", err)
@@ -230,7 +196,7 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = readyStage(tmp); err != nil {
+	if err = readyStage(tmp.File); err != nil {
 		return err
 	}
 	if err = tmp.Close(); err != nil {
@@ -241,34 +207,17 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
 	}
 	// Publish without replacement. Keep the original until the final name
 	// has also been locked, checked for identity, and read back successfully.
-	if err = moveNew(tmp.Name(), j.target, false); err != nil {
+	if err = tmp.publish(j.target); err != nil {
 		return fmt.Errorf("结果改名失败，未覆盖目标：%w", err)
 	}
-	published = true
-	if err = syncParent(parent); err != nil {
-		return fmt.Errorf("目录同步失败，源文件和结果均保留：%w", err)
-	}
-	result, err := openResult(j.target)
+	result, err := r.verifyOutput(ctx, j.target, staged, digest.Sum(nil))
 	if err != nil {
-		return fmt.Errorf("无法复核结果，保留源文件：%w", err)
-	}
-	defer result.Close()
-	final, err := result.Stat()
-	if err != nil || !os.SameFile(final, staged) || reparse(final) {
-		return errors.New("结果文件已变化，保留源文件")
-	}
-	if err = checkPublished(ctx, result, staged.Size(), digest.Sum(nil)); err != nil {
-		if cleanup := dispose(result); cleanup != nil {
-			return fmt.Errorf("%v。源文件保留，无法撤回结果 %s：%w", err, j.target, cleanup)
-		}
-		if closeErr := result.Close(); closeErr != nil {
-			return fmt.Errorf("%v。源文件保留，请核实结果 %s：%w", err, j.target, closeErr)
-		}
 		return err
 	}
+	defer result.Close()
 	// This is the per-file commit point. Do not interrupt removal mid-operation.
 	if err = dispose(in); err != nil {
-		return fmt.Errorf("已写入并核验 %s，但未能删除源文件（可能只读），请核对后手动删除：%w", j.target, err)
+		return fmt.Errorf("未能删除源文件（可能只读），请核对后手动删除：%w", err)
 	}
 	if err = in.Close(); err != nil {
 		return fmt.Errorf("结果已生成，关闭源文件失败，请核实：%w", err)
@@ -277,6 +226,51 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options) (ret error) {
 		return errors.New("结果已生成，未确认源文件已删除，请核实是否只读或占用")
 	}
 	return nil
+}
+
+// On success the caller keeps the verified output locked while deleting the
+// source. Without a confirmed identity we never try to withdraw an output.
+func (r *Result) verifyOutput(ctx context.Context, target string, staged os.FileInfo, digest []byte) (*os.File, error) {
+	r.Published, r.Target = true, target
+	if err := syncParent(filepath.Dir(r.Target)); err != nil {
+		return nil, fmt.Errorf("目录同步失败，源文件保留：%w", err)
+	}
+	r.Verification = UnknownIdentity
+	result, err := openResult(r.Target)
+	if err != nil {
+		return nil, fmt.Errorf("无法重开已发布结果，源文件保留：%w", err)
+	}
+	final, err := result.Stat()
+	if err != nil || !os.SameFile(final, staged) || reparse(final) {
+		if err == nil {
+			err = changed
+		}
+		return nil, errors.Join(fmt.Errorf("无法确认已发布结果身份，源文件保留：%w", err), result.Close())
+	}
+	if err = checkPublished(ctx, result, staged.Size(), digest); err == nil {
+		r.Verification = Verified
+		return result, nil
+	}
+	r.Verification = VerifyFailed
+	if errors.Is(err, context.Canceled) {
+		r.Verification = VerifyCanceled
+	}
+	if cleanup := dispose(result); cleanup != nil {
+		r.Withdrawal = WithdrawFailed
+		return nil, errors.Join(err, fmt.Errorf("源文件保留，无法撤回结果：%w", cleanup), result.Close())
+	}
+	r.Withdrawal = WithdrawUnconfirmed
+	if closeErr := result.Close(); closeErr != nil {
+		return nil, errors.Join(err, fmt.Errorf("源文件保留，关闭结果失败：%w", closeErr))
+	}
+	if _, e := os.Lstat(r.Target); !errors.Is(e, os.ErrNotExist) {
+		if e == nil {
+			e = errors.New("结果路径仍存在")
+		}
+		return nil, errors.Join(err, fmt.Errorf("源文件保留，无法确认撤回：%w", e))
+	}
+	r.Withdrawal = Withdrawn
+	return nil, err
 }
 
 func checkPublished(ctx context.Context, result io.Reader, size int64, expected []byte) error {

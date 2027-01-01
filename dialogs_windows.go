@@ -156,7 +156,7 @@ func shorten(entries []*Entry, edits map[string]string) bool {
 	d.confirm = func() bool {
 		edits[entries[d.index].Path] = get(d.input)
 		for i, e := range entries {
-			if err := validateName(edits[e.Path], e.Dir); err != nil {
+			if err := validateShortName(edits[e.Path], e.Dir); err != nil {
 				d.selectEntry(i)
 				warn(d.h, fmt.Sprintf("第 %d 项需要有效的短名。\r\n%s", i+1, err))
 				focus.Call(d.input)

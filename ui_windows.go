@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"runtime"
 	"syscall"
@@ -201,8 +202,12 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 		case wmStatic, wmEdit:
 			return app.color(wp, lp)
 		case wmDrop:
-			paths := dropPaths(wp)
+			paths, err := dropPaths(wp)
 			if dialog == nil && app.cancel == nil {
+				if err != nil {
+					warn(h, err.Error())
+					return 0
+				}
 				app.start(paths)
 			}
 			return 0
@@ -211,11 +216,9 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 				app.command(wp & 0xffff)
 			}
 			return 0
-		case wmWork:
-			select {
-			case fn := <-uiWork:
-				fn()
-			default:
+		case wmWork, wmTimer:
+			if msg == wmWork || wp == workTimer {
+				app.queue.drain()
 			}
 			return 0
 		case wmDPI:
@@ -233,6 +236,7 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 			}
 			return 0
 		case wmDestroy:
+			app.shutdown()
 			user.NewProc("PostQuitMessage").Call(0)
 			return 0
 		}
@@ -275,7 +279,13 @@ func main() {
 		warn(0, "窗口注册失败。")
 		return
 	}
+	app.queue.window, app.shutdown = context.WithCancel(context.Background())
+	defer func() {
+		app.shutdown()
+		app.workers.Wait()
+	}()
 	app.h = newWindow(title, 0)
+	app.queue.wake = func() error { return wakeUI(app.h) }
 	app.open()
 	runLoop(app.h, false)
 	app.release()

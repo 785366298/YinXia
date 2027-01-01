@@ -1,0 +1,79 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+type Status string
+
+const (
+	Success Status = "成功"
+	Failure Status = "失败"
+	Skipped Status = "跳过"
+)
+
+type Verification string
+type Withdrawal string
+
+const (
+	Unverified      Verification = "未复核"
+	UnknownIdentity Verification = "身份未确认"
+	VerifyFailed    Verification = "复核未通过"
+	VerifyCanceled  Verification = "复核已取消"
+	Verified        Verification = "复核通过"
+
+	NoWithdrawal        Withdrawal = "未撤回"
+	Withdrawn           Withdrawal = "已撤回"
+	WithdrawFailed      Withdrawal = "撤回失败"
+	WithdrawUnconfirmed Withdrawal = "撤回未确认"
+)
+
+type Result struct {
+	Status               Status
+	Path, Target, Detail string
+	Published, Plaintext bool
+	Verification         Verification
+	Withdrawal           Withdrawal
+}
+
+// A joined error also carries a cleanup failure. It must remain visible and
+// count as a failure even if the original operation was canceled.
+func canceledOnly(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == context.Canceled {
+			return true
+		}
+	}
+	return false
+}
+
+func (r Result) line() string {
+	line := fmt.Sprintf("【%s】%s", r.Status, r.Path)
+	if r.Status == Success {
+		return line + "  →  " + filepath.Base(r.Target)
+	}
+	line += "　" + strings.ReplaceAll(r.Detail, "\n", "。")
+	if !r.Published {
+		return line + "　结果未发布"
+	}
+	state := "请核实"
+	switch {
+	case r.Withdrawal == Withdrawn:
+		state = "已撤回"
+	case r.Verification == Verified:
+		state = "已保留"
+	}
+	kind := "结果"
+	if r.Plaintext {
+		kind = "明文结果"
+	}
+	note := string(r.Verification)
+	if r.Withdrawal != Withdrawn {
+		note += "，" + string(r.Withdrawal)
+	}
+	return fmt.Sprintf("%s　%s%s（%s）　路径 %s", line, kind, state, note, r.Target)
+}

@@ -5,10 +5,12 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 )
 
-func reparse(st os.FileInfo) bool { return st.Mode()&os.ModeSymlink != 0 }
-func safeRoot(string) bool        { return true }
+func reparse(st os.FileInfo) bool              { return st.Mode()&os.ModeSymlink != 0 }
+func safeRoot(string) bool                     { return true }
+func selectedName(path string) (string, error) { return filepath.Base(path), nil }
 
 func openSource(path string) (*os.File, error) { return os.Open(path) }
 func dispose(f *os.File) error {
@@ -44,5 +46,7 @@ func syncParent(path string) error {
 
 func openResult(path string) (*os.File, error) { return os.Open(path) }
 
-func createStage(parent string) (*os.File, error) { return os.CreateTemp(parent, ".yinxia-tmp-*") }
-func readyStage(f *os.File) error                 { return nil }
+func createStage(parent string) (*stageFile, error) {
+	return trackStage(os.CreateTemp(parent, ".yinxia-tmp-*"))
+}
+func readyStage(f *os.File) error { return nil }

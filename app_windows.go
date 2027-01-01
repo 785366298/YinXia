@@ -9,12 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 )
 
 type application struct {
 	view
+	queue                            uiQueue
+	shutdown                         context.CancelFunc
+	workers                          sync.WaitGroup
 	key                              *Key
 	keyFile                          string
 	protect                          Protection
@@ -193,15 +198,20 @@ func (a *application) start(paths []string) {
 	if a.cancel != nil || len(paths) == 0 || !a.setup(false) {
 		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if timer, _, err := user.NewProc("SetTimer").Call(a.h, workTimer, 100, 0); timer == 0 {
+		warn(a.h, fmt.Sprintf("无法启动界面通知计时器，本批未开始。%v", err))
+		return
+	}
+	ctx, cancel := context.WithCancel(a.queue.window)
 	a.cancel = cancel
 	a.busy(true)
 	set(a.log, "")
 	set(a.status, "正在扫描文件与文件夹…")
 	h, k, protect := a.h, a.key, a.protect
-	go func() {
-		summary, err := processBatch(ctx, h, k, protect, paths)
-		onUI(h, func() {
+	a.workers.Go(func() {
+		summary, err := processBatch(ctx, &a.queue, h, k, protect, paths)
+		a.queue.enqueue(func() {
+			user.NewProc("KillTimer").Call(h, workTimer)
 			msg := summary
 			switch {
 			case errors.Is(err, context.Canceled):
@@ -211,7 +221,11 @@ func (a *application) start(paths []string) {
 					msg = "已取消　" + msg
 				}
 			case err != nil:
-				msg = "未开始转换　" + err.Error()
+				if msg == "" {
+					msg = "未开始转换　" + err.Error()
+				} else {
+					msg = "转换已停止　" + msg + "　" + err.Error()
+				}
 			default:
 				msg = "已完成　" + msg
 			}
@@ -220,35 +234,34 @@ func (a *application) start(paths []string) {
 			cancel()
 			a.cancel = nil
 			a.busy(false)
-		})
-	}()
+		}, false)
+	})
 }
 
-// Only closures cross threads. The window messages carry no Go pointers.
-var uiWork = make(chan func(), 128)
-
-func onUI(h uintptr, fn func()) {
-	uiWork <- fn
-	for {
-		if ok, _, _ := postMessage.Call(h, wmWork, 0, 0); ok != 0 {
-			return
+func wakeUI(h uintptr) error {
+	if ok, _, err := postMessage.Call(h, wmWork, 0, 0); ok == 0 {
+		switch err {
+		case syscall.Errno(1816): // ERROR_NOT_ENOUGH_QUOTA
+			return errUIQuota
+		case syscall.Errno(1400): // ERROR_INVALID_WINDOW_HANDLE
+			return errUIClosed
+		default:
+			return fmt.Errorf("界面消息投递失败：%w", err)
 		}
-		time.Sleep(time.Millisecond * 10)
 	}
+	return nil
 }
-func askUI(h uintptr, fn func()) {
-	done := make(chan struct{})
-	onUI(h, func() { defer close(done); fn() })
-	<-done
-}
-func processBatch(ctx context.Context, h uintptr, k *Key, protect Protection, paths []string) (string, error) {
+
+func processBatch(ctx context.Context, q *uiQueue, h uintptr, k *Key, protect Protection, paths []string) (string, error) {
 	b, err := collect(ctx, paths, protect)
 	if err != nil {
 		return "", err
 	}
 	action, mixed := b.choice()
 	if mixed {
-		askUI(h, func() { action = chooseDirection(b) })
+		if err := q.ask(ctx, func() { action = chooseDirection(b) }); err != nil {
+			return "", err
+		}
 		if action == 0 {
 			return "", context.Canceled
 		}
@@ -265,7 +278,9 @@ func processBatch(ctx context.Context, h uintptr, k *Key, protect Protection, pa
 		}
 		if len(long) > 0 {
 			var ok bool
-			askUI(h, func() { ok = shorten(long, edits) })
+			if err := q.ask(ctx, func() { ok = shorten(long, edits) }); err != nil {
+				return "", err
+			}
 			if !ok {
 				return "", context.Canceled
 			}
@@ -277,11 +292,16 @@ func processBatch(ctx context.Context, h uintptr, k *Key, protect Protection, pa
 		if len(long) == 0 || ctx.Err() != nil {
 			return "", err
 		}
-		askUI(h, func() { warn(h, err.Error()) })
+		message := err.Error()
+		if err := q.ask(ctx, func() { warn(h, message) }); err != nil {
+			return "", err
+		}
 	}
 	if len(p.Conflicts) > 0 {
 		var skip bool
-		askUI(h, func() { skip = skipConflicts(p.Conflicts) })
+		if err := q.ask(ctx, func() { skip = skipConflicts(p.Conflicts) }); err != nil {
+			return "", err
+		}
 		if !skip {
 			return "", context.Canceled
 		}
@@ -290,7 +310,16 @@ func processBatch(ctx context.Context, h uintptr, k *Key, protect Protection, pa
 	if action == Decrypt {
 		verb = "解密"
 	}
-	onUI(h, func() {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var uiErr error
+	notify := func(fn func()) {
+		if err := q.enqueue(fn, false); err != nil && uiErr == nil {
+			uiErr = err
+			cancel()
+		}
+	}
+	notify(func() {
 		app.appendLine(fmt.Sprintf("本次%s　明文 %d 个　密文 %d 个　文件夹 %d 个", verb, b.Plain, b.Cipher, b.PlainDirs+b.CipherDirs))
 	})
 	var last time.Time
@@ -303,19 +332,17 @@ func processBatch(ctx context.Context, h uintptr, k *Key, protect Protection, pa
 		if done == total {
 			msg = "正在核对落盘结果…"
 		}
-		onUI(h, func() {
+		notify(func() {
 			if ctx.Err() == nil {
 				set(app.status, msg)
 			}
 		})
 	}, Report: func(r Result) {
-		msg := fmt.Sprintf("【%s】%s", r.Status, r.Path)
-		if r.Status == Success {
-			msg += "  →  " + filepath.Base(r.Target)
-		} else {
-			msg += "　" + r.Detail
-		}
-		onUI(h, func() { app.appendLine(msg) })
+		msg := r.line()
+		notify(func() { app.appendLine(msg) })
 	}})
+	if uiErr != nil {
+		return s.String(), uiErr
+	}
 	return s.String(), err
 }

@@ -18,7 +18,7 @@ import (
 	"unicode"
 )
 
-const version = "1.0.0"
+const version = "1.0.1"
 
 type Key [32]byte
 
@@ -103,11 +103,15 @@ func storeBlob(path string, blob []byte) (err error) {
 	if err = checkPath(dir); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".yinxia-tmp-key-*")
+	f, err := trackStage(os.CreateTemp(dir, ".yinxia-tmp-key-*"))
 	if err != nil {
 		return err
 	}
-	defer func() { f.Close(); os.Remove(f.Name()) }()
+	return writeKeyStage(f, path, blob)
+}
+
+func writeKeyStage(f *stageFile, path string, blob []byte) (err error) {
+	defer f.cleanup(&err)
 	if _, err = f.Write(blob); err != nil {
 		return err
 	}
@@ -117,7 +121,7 @@ func storeBlob(path string, blob []byte) (err error) {
 	if err = f.Close(); err != nil {
 		return err
 	}
-	return moveNew(f.Name(), path, false)
+	return f.publish(path)
 }
 
 func clearKey(path string, k *Key) error {

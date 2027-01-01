@@ -27,6 +27,22 @@ func reparse(st os.FileInfo) bool {
 func safeRoot(path string) bool {
 	return len(path) > 3 && path[1] == ':' && path[2] == '\\' && !strings.Contains(path[2:], ":")
 }
+
+// FindFirstFile returns the stored long name, even for a case or 8.3 alias.
+func selectedName(path string) (string, error) {
+	p, err := winPath(path)
+	if err != nil {
+		return "", err
+	}
+	var data syscall.Win32finddata
+	h, err := syscall.FindFirstFile(p, &data)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.FindClose(h)
+	return syscall.UTF16ToString(data.FileName[:]), nil
+}
+
 func winPath(path string) (*uint16, error) {
 	if strings.HasPrefix(path, `\\`) {
 		if !strings.HasPrefix(path, `\\?\`) {
@@ -133,7 +149,7 @@ func openResult(path string) (*os.File, error) {
 
 // Mark the open stage for deletion by Windows if the process is interrupted.
 // A verified file is released from delete-pending only just before publication.
-func createStage(parent string) (*os.File, error) {
+func createStage(parent string) (*stageFile, error) {
 	for attempts := 0; attempts < 10; attempts++ {
 		path := filepath.Join(parent, ".yinxia-tmp-"+rand.Text())
 		p, err := winPath(path)
@@ -147,10 +163,12 @@ func createStage(parent string) (*os.File, error) {
 		if err != nil {
 			return nil, err
 		}
-		f := os.NewFile(uintptr(h), path)
-		if err = deletePending(f, 1); err != nil {
-			f.Close()
-			os.Remove(path)
+		f, err := trackStage(os.NewFile(uintptr(h), path), nil)
+		if err != nil {
+			return nil, err
+		}
+		if err = deletePending(f.File, 1); err != nil {
+			f.cleanup(&err)
 			return nil, err
 		}
 		return f, nil

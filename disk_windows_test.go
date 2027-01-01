@@ -61,3 +61,18 @@ func TestWindowsStreamRefused(t *testing.T) {
 		t.Fatal("stream lost")
 	}
 }
+
+func TestWindowsSelectionAliases(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "Long Folder Name")
+	file := sample(t, filepath.Join(root, "Document Name.txt"), []byte("sample"))
+	alias := filepath.Join(filepath.Dir(root), "LONG FOLDER NAME", "document name.TXT")
+	if _, err := os.Stat(alias); err != nil {
+		t.Skip("case-sensitive directory")
+	}
+	if b := scan(t, alias, file); b.Plain != 1 || len(b.entries) != 1 || filepath.Base(b.entries[0].Path) != "Document Name.txt" {
+		t.Fatal(b)
+	}
+	if b := scan(t, alias, root, filepath.Dir(alias), file); b.PlainDirs != 1 || b.Plain != 1 || len(b.entries) != 2 || len(b.entries[1].children) != 1 {
+		t.Fatal(b)
+	}
+}

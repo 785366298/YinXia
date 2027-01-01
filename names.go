@@ -104,6 +104,27 @@ func looksEncoded(name string) bool {
 	return strings.HasPrefix(name, prefix) && len(name) >= len(prefix)+nameEncoding.EncodedLen(nonceSize+tagSize+1)
 }
 
+func reservedCipherName(name string, dir bool) bool {
+	return looksEncoded(name) && (dir || strings.HasSuffix(strings.ToLower(name), suffix))
+}
+
+func stageName(name string) bool { return strings.HasPrefix(name, ".yinxia-tmp-") }
+
+// Only newly proposed names must be safe to scan again. Existing ciphertext
+// may authenticate a recovery name accepted by an earlier release.
+func validateShortName(name string, dir bool) error {
+	if err := validateName(name, dir); err != nil {
+		return err
+	}
+	if reservedCipherName(name, dir) {
+		return errors.New("此名称会被识别为疑似密文，请换一个不以 yx- 开头的短名")
+	}
+	if stageName(name) {
+		return errors.New("此名称保留给暂存文件，请换一个短名")
+	}
+	return nil
+}
+
 func (k *Key) decodePasted(line string) (string, error) {
 	line = strings.Trim(strings.TrimSpace(line), "\"' \t/\\")
 	if i := strings.LastIndexAny(line, "/\\"); i >= 0 {

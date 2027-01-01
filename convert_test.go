@@ -473,6 +473,10 @@ func TestReadOnlyFailure(t *testing.T) {
 	if string(read(t, a)) != "keep" || !strings.Contains(log[0].Detail, "只读") {
 		t.Fatal(log)
 	}
+	r := log[0]
+	if runtime.GOOS != "windows" && (!r.Published || r.Verification != Verified || r.Withdrawal != NoWithdrawal || !strings.Contains(r.line(), "结果已保留") || !strings.Contains(r.line(), r.Target) || r.Target == "") {
+		t.Fatal(r)
+	}
 	contents(t, dir)
 }
 

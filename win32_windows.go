@@ -59,6 +59,8 @@ const (
 	wmDrop      = 0x233
 	wmDPI       = 0x2e0
 	wmWork      = 0x8001
+	wmTimer     = 0x113
+	workTimer   = 1
 	wmStatic    = 0x138
 	wmEdit      = 0x133
 	wmSetFont   = 0x30
@@ -125,6 +127,7 @@ func runLoop(h uintptr, modal bool) {
 		var m message
 		r, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(r) <= 0 {
+			app.shutdown()
 			if modal {
 				user.NewProc("PostQuitMessage").Call(0)
 			}
@@ -141,21 +144,14 @@ func runLoop(h uintptr, modal bool) {
 	}
 }
 
-func dropPaths(drop uintptr) []string {
+func dropPaths(drop uintptr) ([]string, error) {
 	defer shell.NewProc("DragFinish").Call(drop)
 	n, _, _ := dragQuery.Call(drop, 0xffffffff, 0, 0)
-	var paths []string
-	for i := uintptr(0); i < n; i++ {
-		size, _, _ := dragQuery.Call(drop, i, 0, 0)
-		if size == 0 {
-			continue
-		}
-		buf := make([]uint16, size+1)
-		if read, _, _ := dragQuery.Call(drop, i, uintptr(unsafe.Pointer(&buf[0])), size+1); read == size {
-			paths = append(paths, syscall.UTF16ToString(buf))
-		}
-	}
-	return paths
+	list := readDrop(int(n), func(i int, buf []uint16) int {
+		size, _, _ := dragQuery.Call(drop, uintptr(i), uintptr(unsafe.Pointer(unsafe.SliceData(buf))), uintptr(len(buf)))
+		return int(size)
+	})
+	return list.paths()
 }
 
 type openFileName struct {

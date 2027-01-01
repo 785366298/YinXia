@@ -100,6 +100,41 @@ func (p Protection) reject(path string, st os.FileInfo) bool {
 	return false
 }
 
+// os.SameFile compares volume and file identity. Hard links share both, so
+// require the same on-disk leaf spelling and the same parent directory too.
+type selection struct {
+	entry  *Entry
+	parent os.FileInfo
+}
+
+type selectionIndex struct {
+	all, roots map[string][]selection
+}
+
+func (index *selectionIndex) match(e *Entry, diskName string, parent os.FileInfo) *Entry {
+	if index.all == nil {
+		index.all = make(map[string][]selection)
+		index.roots = make(map[string][]selection)
+	}
+	// A child can overlap a previously selected root through a drive alias.
+	// Two directory enumerations never need a pairwise comparison.
+	candidates := index.roots[diskName]
+	if e.parent == nil {
+		candidates = index.all[diskName]
+	}
+	for _, prior := range candidates {
+		if os.SameFile(prior.entry.info, e.info) && os.SameFile(prior.parent, parent) {
+			return prior.entry
+		}
+	}
+	item := selection{e, parent}
+	index.all[diskName] = append(index.all[diskName], item)
+	if e.parent == nil {
+		index.roots[diskName] = append(index.roots[diskName], item)
+	}
+	return nil
+}
+
 func collect(ctx context.Context, paths []string, protect Protection) (*Batch, error) {
 	roots := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -112,9 +147,12 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 		}
 		roots = append(roots, root)
 	}
-	sort.SliceStable(roots, func(i, j int) bool { return len(roots[i]) < len(roots[j]) })
+	// An 8.3 alias of a child can be shorter than its selected parent.
+	sep := string(filepath.Separator)
+	sort.SliceStable(roots, func(i, j int) bool { return strings.Count(roots[i], sep) < strings.Count(roots[j], sep) })
 	b := new(Batch)
 	seen := map[string]bool{}
+	byName := selectionIndex{}
 	var scan func(string, *Entry)
 	scan = func(path string, parent *Entry) {
 		if ctx.Err() != nil || seen[path] {
@@ -122,10 +160,15 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 		}
 		seen[path] = true
 		e := &Entry{Path: path, parent: parent}
-		if parent != nil {
-			parent.children = append(parent.children, e)
-		}
-		defer func() { b.entries = append(b.entries, e) }()
+		defer func() {
+			if e == nil {
+				return
+			}
+			if parent != nil {
+				parent.children = append(parent.children, e)
+			}
+			b.entries = append(b.entries, e)
+		}()
 		if parent == nil {
 			if filepath.Dir(path) == path || !safeRoot(path) {
 				e.problem = errors.New("不支持盘符根目录或特殊设备路径")
@@ -146,7 +189,48 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 		}
 		e.info = st
 		e.Dir = st.IsDir()
-		if strings.HasPrefix(filepath.Base(path), ".yinxia-tmp-") {
+		// Pin the identity before opening the file for reading on Windows.
+		if !os.SameFile(st, st) {
+			e.problem = changed
+			return
+		}
+		name := filepath.Base(path)
+		if parent == nil {
+			name, err = selectedName(path)
+			if err != nil {
+				e.problem = err
+				return
+			}
+			if name != filepath.Base(path) {
+				path = sibling(path, name)
+				if !unchanged(path, st) {
+					e.problem = changed
+					return
+				}
+				e.Path = path
+			}
+		}
+		if len(roots) > 1 {
+			var parentInfo os.FileInfo
+			if parent != nil {
+				parentInfo = parent.info
+			} else {
+				parentInfo, err = os.Lstat(filepath.Dir(path))
+				if err != nil {
+					e.problem = err
+					return
+				}
+			}
+			if prior := byName.match(e, name, parentInfo); prior != nil {
+				if parent != nil && prior.parent == nil {
+					prior.parent = parent
+					parent.children = append(parent.children, prior)
+				}
+				e = nil
+				return
+			}
+		}
+		if stageName(filepath.Base(path)) {
 			e.problem = errors.New("暂存文件不参与转换，请核实来源")
 			return
 		}
@@ -155,12 +239,8 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 			return
 		}
 		if e.Dir {
-			if !os.SameFile(st, st) {
-				e.problem = changed
-				return
-			} // pin identity on Windows
 			e.Action = Encrypt
-			if looksEncoded(filepath.Base(path)) {
+			if reservedCipherName(filepath.Base(path), true) {
 				e.Action = Decrypt
 				b.CipherDirs++
 			} else {
@@ -244,7 +324,7 @@ func (e *Entry) inspect() error {
 			return malformed
 		}
 	}
-	if looksEncoded(base) && strings.HasSuffix(strings.ToLower(base), suffix) {
+	if reservedCipherName(base, false) {
 		return malformed
 	}
 	if st.Size() > maxSize {
@@ -333,7 +413,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 				if !ok {
 					return nil, fmt.Errorf("需要改短名称：%s", e.Path)
 				}
-				if err := validateName(s, e.Dir); err != nil {
+				if err := validateShortName(s, e.Dir); err != nil {
 					return nil, fmt.Errorf("%s：%w", e.Path, err)
 				}
 				path := sibling(e.Path, s)
