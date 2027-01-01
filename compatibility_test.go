@@ -67,6 +67,66 @@ func TestV101Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.2 converter, key 00..1f, chunks 8/8/2.
+func TestV102Compatibility(t *testing.T) {
+	const folder = "yx-lOWDyHs6lwd9QoQQH76BiZQBHoeN9qfa3rVKnkWOepj6Zg"
+	const file = "yx-cUHt3dgOPqegJYxu4KN-FRwybCmot-veQayCp3SDVGr5NJ5ccDo.yinxia"
+	const data = "WUlOWElBDQoBMl4DC5pC8jP5w71rmnwvjAAAAAgAAAAAAAAAEj15eC1jVUh0M2RnT1BxZWdKWXh1NEtOLUZSd3liQ21vdC12ZVFheUNwM1NEVkdyNU5KNWNjRG8ueWlueGlhupPIRggJLZPUPcM33nNxjiCKZHciFexiKZ0pbjbUQ+D6nZLSe1m1POdVwdMq79Fuio+rb+B9nsK8Z/6Cv3U5ydhQ"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "归档\r\n记录.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "归档", "记录.txt") || string(read(t, path)) != "v102\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
+func TestLegacyShortDirectoryRescan(t *testing.T) {
+	const name = "yx-quarterly-operations-review-2026-release-notes"
+	k := newKey()
+	dir := t.TempDir()
+	token, err := k.encodeName(name, true)
+	if err != nil || validateShortName(name, true) == nil {
+		t.Fatal(name, err)
+	}
+	folder := filepath.Join(dir, token)
+	auto(t, k, sample(t, filepath.Join(folder, "child.txt"), []byte("restored")), 1, 0)
+	log := run(t, prepare(t, scan(t, folder), k, Decrypt, nil), k, Options{}, Summary{OK: 2})
+	restored := filepath.Join(dir, name)
+	if log[1].Target != restored || string(read(t, only(t, restored))) != "restored" {
+		t.Fatal(log)
+	}
+	for _, text := range []string{"【成功】", "已恢复", "核对", "普通目录名", "混拖", "密钥", "不代表恢复失败"} {
+		if !strings.Contains(log[1].line(), text) {
+			t.Fatal(log[1].line())
+		}
+	}
+	b := scan(t, restored)
+	if _, mixed := b.choice(); !mixed || b.CipherDirs != 1 || b.Plain != 1 {
+		t.Fatal(b)
+	}
+	ordinary := filepath.Join(dir, "核对后")
+	if err := os.Rename(restored, ordinary); err != nil {
+		t.Fatal(err)
+	}
+	auto(t, k, ordinary, 2, 0)
+	auto(t, k, only(t, dir), 2, 0)
+	if string(read(t, filepath.Join(ordinary, "child.txt"))) != "restored" {
+		t.Fatal("ordinary name round trip")
+	}
+}
+
 // Simulate names accepted by the v1.0.0 shortening dialog using the unchanged
 // v1 format directly. Current preflight must still reject new uses of them.
 func TestLegacyShortFileRescan(t *testing.T) {

@@ -365,33 +365,55 @@ type Plan struct {
 	fingerprint    string
 }
 
-func folded(path string) string { return strings.ToUpper(filepath.Clean(path)) }
-
-// During a directory walk each parent has its own namespace. For individually
-// selected roots, compare parent identities even when paths use aliases.
-type recoveryKey struct {
+// Compare only leaf names case-insensitively. A walked directory has a unique
+// Entry. Individually selected roots can refer to one parent through aliases.
+type nameKey struct {
 	parent *Entry
 	name   string
 }
 
-type recoveryIndex map[recoveryKey][]*job
+type nameIndex map[nameKey][]*job
 
-func (index recoveryIndex) add(p *Plan, j *job, name string) {
-	key := recoveryKey{j.parent, folded(name)}
+func (index nameIndex) lookup(j *job, key nameKey) *job {
 	for _, first := range index[key] {
-		if j.parent == nil && filepath.Dir(first.Path) != filepath.Dir(j.Path) && !os.SameFile(first.parentInfo, j.parentInfo) {
-			continue
+		if j.parent != nil || filepath.Dir(first.Path) == filepath.Dir(j.Path) || os.SameFile(first.parentInfo, j.parentInfo) {
+			return first
 		}
-		if first.recoveryGroup == 0 {
-			p.recoveryGroups++
-			first.recoveryGroup = p.recoveryGroups
-			first.conflict = true
-		}
-		j.recoveryGroup = first.recoveryGroup
-		j.conflict = true
-		return
+	}
+	return nil
+}
+
+func (j *job) nameKey(name string) nameKey {
+	return nameKey{j.parent, strings.ToUpper(name)}
+}
+
+// Reserve the name, returning the first job to claim it in this directory.
+func (index nameIndex) reserve(j *job, name string) *job {
+	key := j.nameKey(name)
+	if first := index.lookup(j, key); first != nil {
+		return first
 	}
 	index[key] = append(index[key], j)
+	return nil
+}
+
+func (p *Plan) groupRecovery(first, j *job) {
+	if first.recoveryGroup == 0 {
+		p.recoveryGroups++
+		first.recoveryGroup = p.recoveryGroups
+		first.conflict = true
+	}
+	j.recoveryGroup = first.recoveryGroup
+	j.conflict = true
+}
+
+// A renamed ciphertext still carries its original token in the file header.
+func (e *Entry) recoveryName(k *Key) (string, error) {
+	token := e.head.token
+	if e.Dir {
+		token = filepath.Base(e.Path)
+	}
+	return k.decodeName(token, e.Dir)
 }
 
 type conflictPrompt struct {
@@ -410,7 +432,11 @@ func (p *Plan) conflictPrompt() conflictPrompt {
 	groups := make([][]string, p.recoveryGroups+1)
 	for _, j := range p.jobs {
 		if n := j.recoveryGroup; n != 0 {
-			groups[n] = append(groups[n], j.Path)
+			path := j.Path
+			if j.Action == Decrypt {
+				path = "【已有密文】" + path
+			}
+			groups[n] = append(groups[n], path)
 		} else if j.conflict {
 			groups[0] = append(groups[0], j.target)
 		}
@@ -426,7 +452,7 @@ func (p *Plan) conflictPrompt() conflictPrompt {
 	}
 	return conflictPrompt{
 		title:   "加密前发现恢复名冲突",
-		heading: fmt.Sprintf("有 %d 组名称仅大小写不同", p.recoveryGroups),
+		heading: fmt.Sprintf("有 %d 组恢复名相同或仅大小写不同", p.recoveryGroups),
 		advice:  "同组项目无法一起原地恢复。请放到不同文件夹分开处理。",
 		list:    strings.Join(lines, "\r\n"),
 	}
@@ -443,10 +469,10 @@ func (index directoryIndex) exists(path string) (bool, error) {
 		}
 		index[parent] = make(map[string]bool, len(names))
 		for _, n := range names {
-			index[parent][folded(n.Name())] = true
+			index[parent][strings.ToUpper(n.Name())] = true
 		}
 	}
-	if index[parent][folded(filepath.Base(path))] {
+	if index[parent][strings.ToUpper(filepath.Base(path))] {
 		return true, nil
 	}
 	_, err := os.Lstat(path) // includes short name aliases on Windows
@@ -465,9 +491,9 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 		return nil, errors.New("请先设置密钥并选择转换方向")
 	}
 	plan := &Plan{action: action, key: k, fingerprint: k.fingerprint()}
-	targets := map[string]*job{}
-	recoveries := recoveryIndex{}
-	proposed := map[string]bool{}
+	targets := nameIndex{}
+	recoveries := nameIndex{}
+	proposed := nameIndex{}
 	index := directoryIndex{}
 	for _, e := range b.entries {
 		if err := ctx.Err(); err != nil {
@@ -493,39 +519,55 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 				if err != nil {
 					return nil, err
 				}
-				if exists || proposed[folded(path)] {
+				if exists || proposed.reserve(j, s) != nil {
 					return nil, fmt.Errorf("新名称与已有或计划名称冲突：%s", path)
 				}
-				proposed[folded(path)] = true
 				name = s
 			}
 			recoveryName := name
 			name, j.problem = k.encodeName(recoveryName, e.Dir)
 			if j.problem == nil {
-				recoveries.add(plan, j, recoveryName)
+				if first := recoveries.reserve(j, recoveryName); first != nil {
+					plan.groupRecovery(first, j)
+				}
 			}
 		} else {
-			if !e.Dir {
-				name = e.head.token
-			}
-			name, j.problem = k.decodeName(name, e.Dir)
+			name, j.problem = e.recoveryName(k)
 		}
 		if j.problem != nil {
 			continue
 		}
 		j.target = sibling(e.Path, name)
-		key := folded(j.target)
 		exists, err := index.exists(j.target)
 		if err != nil {
 			j.problem = err
 			continue
 		}
-		previous := targets[key]
+		previous := targets.reserve(j, name)
 		if previous != nil {
 			previous.conflict = true
 		}
 		j.conflict = j.conflict || exists || previous != nil
-		targets[key] = j
+	}
+	// Match existing ciphertext only against this batch's new encryptions.
+	// Do this after indexing all plaintexts so order doesn't matter. A failed
+	// name check must not turn an opposite-direction skip into a failure.
+	if action == Encrypt && len(recoveries) != 0 && b.Cipher+b.CipherDirs > 0 {
+		for _, j := range plan.jobs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if j.Action != Decrypt || j.problem != nil {
+				continue
+			}
+			name, err := j.recoveryName(k)
+			if err != nil {
+				continue
+			}
+			if first := recoveries.lookup(j, j.nameKey(name)); first != nil {
+				plan.groupRecovery(first, j)
+			}
+		}
 	}
 	// A folder that the user chose to skip must retain all its contents.
 	byEntry := make(map[*Entry]*job, len(plan.jobs))
@@ -542,7 +584,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 		} else if j.conflict {
 			plan.Conflicts = append(plan.Conflicts, j.target)
 		}
-		if j.target != "" && proposed[folded(j.target)] {
+		if len(proposed) != 0 && j.target != "" && proposed.lookup(j, j.nameKey(filepath.Base(j.target))) != nil {
 			return nil, fmt.Errorf("与计划名称冲突：%s", j.target)
 		}
 	}

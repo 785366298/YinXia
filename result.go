@@ -36,6 +36,7 @@ type Result struct {
 	Status               Status
 	Path, Target, Detail string
 	Published, Plaintext bool
+	RestoredDir          bool
 	Verification         Verification
 	Withdrawal           Withdrawal
 }
@@ -58,6 +59,12 @@ func (r Result) line() string {
 		line += "  →  " + name
 		if r.Plaintext && (reservedCipherName(name, false) || stageName(name)) {
 			line += "　旧版改短名文件，内容已恢复。" + checkRestoredFile
+		}
+		if r.RestoredDir && (reservedCipherName(name, true) || stageName(name)) {
+			line += "　旧版特殊目录名已恢复。请保留副本，核对清单和内容后改用普通目录名。"
+			if reservedCipherName(name, true) {
+				line += "再次选择时可能出现混拖提示或「名称无效、被改动或密钥不匹配」错误，不代表恢复失败。"
+			}
 		}
 		return line
 	}

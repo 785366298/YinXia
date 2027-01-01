@@ -26,6 +26,17 @@ type Options struct {
 
 var conflictsPending = errors.New("检测到同名目标，请选择跳过冲突或取消整批")
 
+func (j *job) conflictDetail() string {
+	if j.recoveryGroup != 0 {
+		detail := fmt.Sprintf("恢复名冲突（第 %d 组），请分开处理", j.recoveryGroup)
+		if j.Action == Decrypt {
+			return "已有密文，与本次转换方向不同。" + detail
+		}
+		return detail
+	}
+	return "目标重名，未覆盖：" + j.target
+}
+
 func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 	var totals Summary
 	if k == nil || p.key != k || k.fingerprint() != p.fingerprint {
@@ -47,14 +58,17 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			r.Status, r.Detail = Skipped, "已取消"
 		case j.parentConflict:
 			r.Status, r.Detail = Skipped, "所在文件夹重名，保留全部内容"
+			if j.problem != nil {
+				r.Detail += "。" + j.problem.Error()
+			} else if j.conflict {
+				r.Detail += "。" + j.conflictDetail()
+			}
 		case j.problem == errStageName || j.problem == errCipherLikeName:
 			r.Status, r.Detail = Skipped, j.problem.Error()
 		case j.problem != nil:
 			err = j.problem
-		case j.recoveryGroup != 0:
-			r.Status, r.Detail = Skipped, fmt.Sprintf("恢复名冲突（第 %d 组），请分开处理", j.recoveryGroup)
 		case j.conflict:
-			r.Status, r.Detail = Skipped, "目标重名，未覆盖："+j.target
+			r.Status, r.Detail = Skipped, j.conflictDetail()
 		case blocked[j.Entry]:
 			r.Status, r.Detail = Skipped, "内部有失败、冲突或保留名称，保留文件夹原名"
 		case j.Action != p.action:
@@ -63,6 +77,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			err = j.moveDirectory(ctx, renamed)
 			if err == nil {
 				r.Published, r.Target = true, j.target
+				r.RestoredDir = j.Action == Decrypt
 			}
 		default:
 			err = j.convert(ctx, k, opt, &r)
