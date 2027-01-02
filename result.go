@@ -35,6 +35,7 @@ const (
 type Result struct {
 	Status               Status
 	Path, Target, Detail string
+	Err                  error // original failure chain for Report callers
 	Published, Plaintext bool
 	RestoredDir          bool
 	Verification         Verification

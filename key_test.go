@@ -82,6 +82,9 @@ func TestPastedNames(t *testing.T) {
 	if got := k.decodeLines(a[:8] + " " + a[8:]); got != name {
 		t.Fatal(got)
 	}
+	if got := k.decodeLines(strings.TrimPrefix(a, prefix) + "\n" + strings.TrimPrefix(d, prefix)); got != name+"\r\n旅行照片" {
+		t.Fatal(got)
+	}
 	corrupted := []byte(a)
 	corrupted[10] ^= 1
 	if got := k.decodeLines(a + "\n" + string(corrupted)); got != name+"\r\n【失败】"+badName.Error() {
@@ -92,6 +95,44 @@ func TestPastedNames(t *testing.T) {
 	}
 	if _, err := k.decodeName(strings.TrimSuffix(a, suffix), true); err == nil {
 		t.Fatal("type confusion")
+	}
+}
+
+func TestPastedRepeatedPrefix(t *testing.T) {
+	// Fixed v1 names, synthetic key 00..1f and distinct nonces whose Base64url
+	// encodings start with "yx-". The last token authenticates a reserved name.
+	const file = "yx-yx-AAAAAAAAAAAAAccey6Dv11qY-G7oMPW6gIHFgm6jHdN3L-8U.yinxia"
+	const folder = "yx-yx-AAAAAAAAAAAABLpBQdyuCKP9lTKUISKn_0nfesLrjaw"
+	const reserved = "yx-yx-AAAAAAAAAAAACYsgMFP77pdkb5mnliol3Ok9MkA.yinxia"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	shortFile := strings.TrimPrefix(file, prefix)
+	shortDir := strings.TrimPrefix(folder, prefix)
+	for _, input := range []string{
+		file + "\n" + folder,
+		shortFile + "\n" + shortDir,
+		`C:\下载\` + strings.TrimSuffix(shortFile, suffix) + "\n /网盘/" + shortDir + "/ ",
+	} {
+		if got := k.decodeLines(input); got != "文档.txt\r\n相册" {
+			t.Errorf("%q decoded to %q", input, got)
+		}
+	}
+	wrong := *k
+	wrong[0]++
+	for _, token := range []string{file, folder, shortFile, shortDir} {
+		if got := wrong.decodeLines(token); got != "【失败】"+badName.Error() {
+			t.Fatal("wrong key", got)
+		}
+		if got := k.decodeLines(strings.Replace(token, "AA", "AB", 1)); got != "【失败】"+badName.Error() {
+			t.Fatal("transcription error", got)
+		}
+	}
+	for _, token := range []string{reserved, strings.TrimPrefix(reserved, prefix)} {
+		if got := k.decodeLines(token); got != "【失败】"+badName.Error() {
+			t.Fatal("accepted CON", got)
+		}
 	}
 }
 

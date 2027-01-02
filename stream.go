@@ -11,14 +11,15 @@ import (
 )
 
 const (
-	magic         = "YINXIA\r\n"
+	magicID       = "YINXIA"
+	magic         = magicID + "\r\n"
 	formatVersion = 1
 	headerSize    = 38 // magic, version, 16-byte salt, chunk size, length, name size
 	defaultChunk  = 1 << 20
 	maxSize       = 10 << 30
 )
 
-var malformed = errors.New("密文格式或完整性校验失败，文件可能已损坏，或密钥不匹配")
+var malformed = errors.New("密文格式无效，文件可能已损坏或版本不受支持")
 
 type progressFunc func(done, total int64)
 type header struct {
@@ -43,9 +44,42 @@ func makeHeader(size int64, chunk int, token string) (header, error) {
 	return header{b, size, chunk, token}, nil
 }
 
+// io.ReadFull discards an error returned together with the last requested
+// bytes. A storage error must stop verification even when the buffer is full.
+func readFull(r io.Reader, buf []byte) error {
+	n := 0
+	for n < len(buf) {
+		m, err := r.Read(buf[n:])
+		n += m
+		if err == io.EOF && n == len(buf) {
+			return nil
+		}
+		if err == io.EOF && n > 0 {
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		if m == 0 {
+			return io.ErrNoProgress
+		}
+	}
+	return nil
+}
+
+func readFailure(stage string, err error) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%s失败，文件可能已截断：%w", stage, err)
+	}
+	return fmt.Errorf("%s失败，请排查存储设备和连接：%w", stage, err)
+}
+
 func readHeader(r io.Reader) (header, error) {
 	b := make([]byte, headerSize+255)
-	if _, err := io.ReadFull(r, b[:headerSize]); err != nil || string(b[:8]) != magic || b[8] != formatVersion || b[37] == 0 {
+	if err := readFull(r, b[:headerSize]); err != nil {
+		return header{}, readFailure("读取固定头", err)
+	}
+	if string(b[:8]) != magic || b[8] != formatVersion || b[37] == 0 {
 		return header{}, malformed
 	}
 	chunk := int(binary.BigEndian.Uint32(b[25:29]))
@@ -54,10 +88,21 @@ func readHeader(r io.Reader) (header, error) {
 		return header{}, malformed
 	}
 	b = b[:headerSize+int(b[37])]
-	if _, err := io.ReadFull(r, b[headerSize:]); err != nil {
-		return header{}, malformed
+	if err := readFull(r, b[headerSize:]); err != nil {
+		return header{}, readFailure("读取加密名", err)
 	}
 	return header{b, size, chunk, string(b[headerSize:])}, nil
+}
+
+func readMatchingHeader(r io.Reader, expected header) (header, error) {
+	h, err := readHeader(r)
+	if err != nil {
+		return header{}, err
+	}
+	if !bytes.Equal(h.raw, expected.raw) {
+		return header{}, errors.New("密文头与预期不一致")
+	}
+	return h, nil
 }
 
 func (h header) diskSize() int64 {
@@ -67,10 +112,14 @@ func (h header) diskSize() int64 {
 
 func exactEnd(r io.Reader) error {
 	var extra [1]byte
-	if n, err := io.ReadFull(r, extra[:]); n != 0 || err != io.EOF {
-		return errors.New("长度不符或有多余数据")
+	err := readFull(r, extra[:])
+	if err == io.EOF {
+		return nil
 	}
-	return nil
+	if err != nil {
+		return readFailure("检查文件尾", err)
+	}
+	return errors.New("文件尾有多余数据，长度不符")
 }
 
 // The reader is positioned just after the header when opening a ciphertext.
@@ -108,8 +157,8 @@ func (h header) blocks(ctx context.Context, k *Key, encrypt bool, src io.Reader,
 		if !encrypt {
 			inLen += tagSize
 		}
-		if _, err = io.ReadFull(src, buf[:inLen]); err != nil {
-			return fmt.Errorf("读取分块失败，文件可能已截断：%w", err)
+		if err = readFull(src, buf[:inLen]); err != nil {
+			return readFailure("读取分块", err)
 		}
 		var out []byte
 		if encrypt {
@@ -117,7 +166,7 @@ func (h header) blocks(ctx context.Context, k *Key, encrypt bool, src io.Reader,
 		} else {
 			out, err = a.Open(buf[:0], nonce[:], buf[:inLen], aad)
 			if err != nil {
-				return malformed
+				return errors.New("密文完整性校验失败，请核对密钥指纹并检查文件是否被改动")
 			}
 		}
 		if m, e := dst.Write(out); e != nil {
@@ -145,7 +194,10 @@ type compareWriter struct {
 
 func (w *compareWriter) Write(p []byte) (int, error) {
 	b := w.buf[:len(p)]
-	if _, err := io.ReadFull(w.r, b); err != nil || !bytes.Equal(p, b) {
+	if err := readFull(w.r, b); err != nil {
+		return 0, readFailure("逐字节比对时读取明文", err)
+	}
+	if !bytes.Equal(p, b) {
 		return 0, errors.New("落盘内容与原文不一致")
 	}
 	return len(p), nil
@@ -160,9 +212,9 @@ func verifyPair(ctx context.Context, k *Key, encrypted, plain io.ReadSeeker, exp
 	if _, err := plain.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	h, err := readHeader(encrypted)
-	if err != nil || !bytes.Equal(h.raw, expected.raw) {
-		return malformed
+	h, err := readMatchingHeader(encrypted, expected)
+	if err != nil {
+		return err
 	}
 	w := &compareWriter{plain, make([]byte, min(h.size, int64(h.chunk)))}
 	defer clear(w.buf)

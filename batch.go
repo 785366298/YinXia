@@ -57,6 +57,7 @@ const legacyDirHint = "请先核对密钥指纹。若这是旧版特殊目录名
 
 var errStageName = errors.New("此名称保留给暂存文件，来源不明请另行核实。" + legacyHint)
 var errCipherLikeName = errors.New("名称像密文，但未识别到密文头。" + legacyHint)
+var errShortMagic = errors.New("文件只含部分隐匣标识，可能是被截断的密文。已保留源文件，请核实来源和文件长度。")
 
 func checkPath(path string) error {
 	var parts []string
@@ -301,9 +302,13 @@ func (e *Entry) inspect() error {
 	}
 	e.info = st
 	var first [len(magic)]byte
-	n, err := io.ReadFull(f, first[:])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return err
+	n := int(min(st.Size(), int64(len(first))))
+	if err := readFull(f, first[:n]); err != nil {
+		return readFailure("读取文件标识", err)
+	}
+	// Require the entire six-byte identifier. Only the CR/LF may be missing.
+	if n >= len(magicID) && n < len(magic) && string(first[:n]) == magic[:n] {
+		return errShortMagic
 	}
 	if string(first[:n]) == magic {
 		e.Action = Decrypt
@@ -313,8 +318,11 @@ func (e *Entry) inspect() error {
 		if e.head, err = readHeader(f); err != nil {
 			return err
 		}
-		if e.head.diskSize() != st.Size() {
-			return malformed
+		if size := e.head.diskSize(); size != st.Size() {
+			if st.Size() < size {
+				return errors.New("密文长度不足，文件可能已截断")
+			}
+			return errors.New("密文长度超出预期，文件尾可能有多余数据")
 		}
 		return nil
 	}
@@ -323,8 +331,8 @@ func (e *Entry) inspect() error {
 	if n == len(magic) && almostMagic(first) && st.Size() >= headerSize {
 		// A renamed ciphertext may have lost its marker in a one-byte edit.
 		var rest [headerSize - len(magic)]byte
-		if _, err := io.ReadFull(f, rest[:]); err != nil {
-			return err
+		if err := readFull(f, rest[:]); err != nil {
+			return readFailure("读取疑似密文固定头", err)
 		}
 		if rest[0] == formatVersion && rest[len(rest)-1] > 0 {
 			return malformed

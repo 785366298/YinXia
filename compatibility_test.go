@@ -117,6 +117,31 @@ func TestV103Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.4 converter, key 00..1f, chunks 8/8/2.
+func TestV104Compatibility(t *testing.T) {
+	const folder = "yx-IKYHOCvSIqSPIDejkihomNOmc6FUMMuLnyGNNG7Pmg2AkQ"
+	const file = "yx-8p2FEADnZcyi5lkYkHaqK0vxQmFkvwex-ZDa-cEM5bPKvjp8MtU.yinxia"
+	const data = "WUlOWElBDQoBtMc5aRv3Y6otkmsNGdfZcAAAAAgAAAAAAAAAEj15eC04cDJGRUFEblpjeWk1bGtZa0hhcUswdnhRbUZrdndleC1aRGEtY0VNNWJQS3ZqcDhNdFUueWlueGlhr9WH4CzbbWsj8GS9jkdTz7DdvwfoDKQIByxiztDZ4e0QSpsu8dCG3fzM8xVnjCTVoLvYqn9eg2LA1TpVaiMya0p/"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "存档\r\n清单.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "存档", "清单.txt") || string(read(t, path)) != "v104\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {

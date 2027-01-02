@@ -5,10 +5,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -250,6 +252,9 @@ func TestRejectDamaged(t *testing.T) {
 			if log[0].Status != Failure || only(t, dir) != path || !bytes.Equal(read(t, path), b) {
 				t.Fatal("lost input", log)
 			}
+			if kind == "tag" && (!strings.Contains(log[0].Detail, "核对密钥") || strings.Contains(log[0].Detail, "排查存储")) {
+				t.Fatal(log[0].Detail)
+			}
 		})
 	}
 }
@@ -275,6 +280,79 @@ func TestCancellation(t *testing.T) {
 		cancel()
 		if !errors.Is(err, context.Canceled) || s.Skipped != 1 || status != Skipped || only(t, dir) != path || !bytes.Equal(before, read(t, path)) {
 			t.Fatal(s, err, status)
+		}
+	}
+}
+
+func TestRenamedMagicPrefixes(t *testing.T) {
+	k := newKey()
+	for n := 0; n <= len(magic); n++ {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			dir := t.TempDir()
+			auto(t, k, sample(t, filepath.Join(dir, "原件.txt"), []byte("data")), 1, 0)
+			path := filepath.Join(dir, "download.bin")
+			if err := os.Rename(only(t, dir), path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(path, int64(n)); err != nil {
+				t.Fatal(err)
+			}
+			b := scan(t, path)
+			d, mixed := b.choice()
+			e := b.entries[0]
+			if mixed || b.Cipher != 0 {
+				t.Fatal(b)
+			}
+			p := prepare(t, b, k, d, nil)
+			switch {
+			case n < 6:
+				if b.Plain != 1 || e.Action != Encrypt || e.problem != nil {
+					t.Fatal(b, e)
+				}
+				run(t, p, k, Options{}, Summary{OK: 1})
+				auto(t, k, only(t, dir), 1, 0)
+			case n < len(magic):
+				r := run(t, p, k, Options{}, Summary{Skipped: 1})[0]
+				if b.Plain != 0 || e.Action != 0 || e.problem == nil || r.Published ||
+					!strings.Contains(r.Detail, "截断") || !strings.Contains(r.Detail, "核实") {
+					t.Fatal(b, e, r)
+				}
+			default:
+				r := run(t, p, k, Options{}, Summary{Failed: 1})[0]
+				if b.Plain != 0 || e.Action != Decrypt || !errors.Is(r.Err, io.ErrUnexpectedEOF) || r.Published {
+					t.Fatal(b, e, r)
+				}
+			}
+			if only(t, dir) != path || string(read(t, path)) != magic[:n] {
+				t.Fatal("prefix lost or changed")
+			}
+		})
+	}
+}
+
+func TestSmallPlaintextAndSuspectSibling(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "下载")
+	suspect := sample(t, filepath.Join(root, "download.bin"), []byte("YINXIA\r"))
+	plain := []string{"x", "abc123", "YINXIB", "YINXIA!", "YINXIA\rX", "YINXIA text"}
+	for i, data := range plain {
+		sample(t, filepath.Join(root, strconv.Itoa(i)), []byte(data))
+	}
+	b := scan(t, root)
+	if b.Plain != len(plain) || b.Cipher != 0 {
+		t.Fatal(b)
+	}
+	for _, d := range []Direction{Encrypt, Decrypt} {
+		run(t, prepare(t, b, k, d, nil), k, Options{}, Summary{OK: len(plain), Skipped: 2})
+		if only(t, dir) != root || len(contents(t, root)) != len(plain)+1 || string(read(t, suspect)) != "YINXIA\r" {
+			t.Fatal("affected suspect file or parent")
+		}
+		b = scan(t, root)
+	}
+	for i, data := range plain {
+		if string(read(t, filepath.Join(root, strconv.Itoa(i)))) != data {
+			t.Fatal("changed small plaintext", i)
 		}
 	}
 }

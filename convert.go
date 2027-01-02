@@ -63,14 +63,14 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			} else if j.hasConflict() {
 				r.Detail += "。" + j.conflictDetail()
 			}
-		case j.problem == errStageName || j.problem == errCipherLikeName:
+		case j.problem == errStageName || j.problem == errCipherLikeName || j.problem == errShortMagic:
 			r.Status, r.Detail = Skipped, j.problem.Error()
 		case j.problem != nil:
 			err = j.problem
 		case j.hasConflict():
 			r.Status, r.Detail = Skipped, j.conflictDetail()
 		case blocked[j.Entry]:
-			r.Status, r.Detail = Skipped, "内部有失败、冲突或保留名称，保留文件夹原名"
+			r.Status, r.Detail = Skipped, "内部有失败、冲突或待核实的项目，保留文件夹原名"
 		case j.Action != p.action:
 			r.Status, r.Detail = Skipped, "与本次转换方向不同"
 		case j.Dir:
@@ -85,7 +85,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		if canceledOnly(err) {
 			r.Status, r.Detail = Skipped, "已取消，源文件保留"
 		} else if err != nil {
-			r.Status, r.Detail = Failure, err.Error()
+			r.Status, r.Detail, r.Err = Failure, err.Error(), err
 		}
 		if r.Status == Failure || j.problem != nil || j.hasConflict() || blocked[j.Entry] {
 			blocked[j.parent] = true
@@ -183,9 +183,9 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result) (ret 
 			return err
 		}
 	} else {
-		h, err = readHeader(in)
-		if err != nil || !bytes.Equal(j.head.raw, h.raw) {
-			return malformed
+		h, err = readMatchingHeader(in, j.head)
+		if err != nil {
+			return fmt.Errorf("解密前复查密文头失败：%w", err)
 		}
 	}
 	parent := filepath.Dir(j.Path)
@@ -301,14 +301,17 @@ func checkPublished(ctx context.Context, result io.Reader, size int64, expected 
 			return err
 		}
 		chunk := buf[:min(size, int64(len(buf)))]
-		if _, err := io.ReadFull(result, chunk); err != nil {
-			return fmt.Errorf("复核结果失败，保留源文件：%w", err)
+		if err := readFull(result, chunk); err != nil {
+			return fmt.Errorf("发布后复核失败，已保留源文件：%w", readFailure("读取结果", err))
 		}
 		hash.Write(chunk)
 		size -= int64(len(chunk))
 	}
-	if exactEnd(result) != nil || !bytes.Equal(hash.Sum(nil), expected) {
-		return errors.New("最终结果校验异常，已保留源文件")
+	if err := exactEnd(result); err != nil {
+		return fmt.Errorf("发布后复核失败，已保留源文件：%w", err)
+	}
+	if !bytes.Equal(hash.Sum(nil), expected) {
+		return errors.New("发布后复核发现结果摘要不一致，已保留源文件")
 	}
 	return ctx.Err()
 }

@@ -139,13 +139,19 @@ func (k *Key) decodePasted(line string) (string, error) {
 	if len(line) >= len(suffix) && strings.EqualFold(line[len(line)-len(suffix):], suffix) {
 		line = line[:len(line)-len(suffix)]
 	}
-	if !strings.HasPrefix(line, prefix) {
-		line = prefix + line
+	tryName := func(token string) (string, error) {
+		if name, err := k.decodeName(token+suffix, false); err == nil {
+			return name, nil
+		}
+		return k.decodeName(token, true)
 	}
-	if name, err := k.decodeName(line+suffix, false); err == nil {
-		return name, nil
+	// The Base64url body can itself start with "yx-". Prefer a complete name.
+	if strings.HasPrefix(line, prefix) {
+		if name, err := tryName(line); err == nil {
+			return name, nil
+		}
 	}
-	return k.decodeName(line, true)
+	return tryName(prefix + line)
 }
 
 func (k *Key) decodeLines(input string) string {
