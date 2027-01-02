@@ -27,29 +27,12 @@ func (c canvas) fill(b uiBox, color uintptr) {
 	fillRect.Call(c.dc, uintptr(unsafe.Pointer(&r)), brush(color))
 }
 
-func (c canvas) panel(b uiBox, radius int, bg, edge uintptr, dashed bool) {
-	c.panelPixels(b.scaled(c.scale), radius, bg, edge, dashed)
+func (c canvas) panel(b uiBox, radius int, bg, edge uintptr) {
+	c.panelPixels(b.scaled(c.scale), radius, bg, edge)
 }
 
-func (c canvas) panelPixels(r uiBox, radius int, bg, edge uintptr, dashed bool) {
-	var pen uintptr
-	width := uintptr(max(1, c.px(1)))
-	if dashed {
-		// Geometric PS_USERSTYLE pens keep the dash and gap in proportion to DPI.
-		lb := struct {
-			Style, Color uint32
-			_            uintptr
-		}{Color: uint32(colorRef(edge))}
-		dashes := [2]uint32{uint32(c.px(8)), uint32(c.px(5))}
-		pen, _, _ = gdi.NewProc("ExtCreatePen").Call(0x10207, width, uintptr(unsafe.Pointer(&lb)), 2, uintptr(unsafe.Pointer(&dashes[0])))
-	}
-	if pen == 0 {
-		style := uintptr(0)
-		if dashed {
-			style, width = 1, 1
-		} // PS_DASH
-		pen, _, _ = createPen.Call(style, width, colorRef(edge))
-	}
+func (c canvas) panelPixels(r uiBox, radius int, bg, edge uintptr) {
+	pen, _, _ := createPen.Call(0, uintptr(max(1, c.px(1))), colorRef(edge))
 	prevPen, _, _ := selectObject.Call(c.dc, pen)
 	prevBrush, _, _ := selectObject.Call(c.dc, brush(bg))
 	d := uintptr(c.px(radius * 2))
@@ -85,7 +68,7 @@ func (c canvas) arrow(b uiBox) {
 
 func framed(p part) bool {
 	switch p {
-	case nameInput, nameOutput, keyText, currentPath, items, shortInput:
+	case pathInput, nameInput, nameOutput, keyText, currentPath, items, shortInput:
 		return true
 	}
 	return false
@@ -104,30 +87,36 @@ func (c canvas) background(r *rect) {
 		i := l[logo].scaled(c.scale)
 		user.NewProc("DrawIconEx").Call(c.dc, uintptr(i.x), uintptr(i.y), appIcon, uintptr(i.w), uintptr(i.h), 0, 0, 3)
 	}
-	if b, ok := l[badge]; ok {
-		c.panel(b, 18, mint, mint, false)
-		c.panel(uiBox{b.x + 12, b.y + 14, 8, 8}, 4, green, green, false)
+	if b, ok := l[workCard]; ok {
+		c.panel(b, 12, white, line)
+		c.fill(uiBox{b.x + 1, b.y + 54, b.w - 2, 1}, line)
+		if c.total > 0 {
+			track := l[progressTrack]
+			c.fill(track, line)
+			track.w = track.w * c.finished / c.total
+			c.fill(track, blue)
+		}
+		if c.tab == aboutTab {
+			i := l[logo].scaled(c.scale)
+			user.NewProc("DrawIconEx").Call(c.dc, uintptr(i.x), uintptr(i.y), appIcon, uintptr(i.w), uintptr(i.h), 0, 0, 3)
+		}
+	}
+	if b, ok := l[badge]; ok && c.visible(badge) {
+		c.panel(b, 18, mint, mint)
+		c.panel(uiBox{b.x + 12, b.y + 14, 8, 8}, 4, green, green)
 	}
 	if b, ok := l[formCard]; ok {
 		if c.screen == mixedScreen {
-			c.panel(b, 10, blueTint, blueTint, false)
+			c.panel(b, 10, blueTint, blueTint)
 		} else {
-			c.panel(b, 12, white, line, false)
+			c.panel(b, 12, white, line)
 		}
 	}
-	if b, ok := l[caution]; ok {
-		c.panel(b, 9, cream, cream, false)
+	if b, ok := l[caution]; ok && c.visible(caution) {
+		c.panel(b, 9, cream, cream)
 		icon := uiBox{b.x + 12, b.y + (b.h-18)/2, 18, 18}
-		c.panel(icon, 9, amber, amber, false)
+		c.panel(icon, 9, amber, amber)
 		c.text(icon.scaled(c.scale).rect(), "!", buttonFont, white)
-	}
-	if b, ok := l[dropZone]; ok {
-		c.panel(b, 14, blueTint, blueLine, true)
-		c.arrow(l[dropIcon])
-		c.panel(l[namesCard], 12, white, line, false)
-		log := l[logCard]
-		c.panel(log, 12, white, line, false)
-		c.fill(uiBox{log.x + 1, log.y + 46, log.w - 2, 1}, line)
 	}
 	if b, ok := l[footer]; ok {
 		c.fill(b, surface)
@@ -135,12 +124,12 @@ func (c canvas) background(r *rect) {
 	}
 	focused, _, _ := user.NewProc("GetFocus").Call()
 	for _, child := range c.widgets {
-		if framed(child.part) {
+		if framed(child.part) && c.visible(child.part) {
 			edge := uintptr(outline)
 			if child.h == focused {
 				edge = blue
 			}
-			c.panel(l[child.part], 8, child.bg, edge, false)
+			c.panel(l[child.part], 8, child.bg, edge)
 		}
 	}
 }
@@ -205,36 +194,62 @@ func (v *view) drawButton(lp uintptr) uintptr {
 	c := canvas{v, d.DC}
 	face, focusBox := d.Bounds.buttonBoxes(v.scale)
 	bg, edge, fg := uintptr(white), uintptr(outline), uintptr(ink)
-	primary := w.part == generate || w.part == files || w.part == decode || w.part == accept
+	if w.part >= fileTab && w.part <= aboutTab {
+		selected := w.part == v.tab
+		fg = muted
+		if selected || v.hot == w.h || d.State&1 != 0 {
+			fg = blue
+		}
+		if d.State&0x10 != 0 {
+			c.panelPixels(focusBox, 5, blueTint, blueLine)
+		}
+		c.text(d.Bounds, get(w.h), w.font, fg)
+		if selected {
+			mark := focusBox
+			mark.x, mark.w = face.x+v.px(16), face.w-2*v.px(16)
+			mark.h = max(2, v.px(3))
+			mark.y = face.bottom() - mark.h
+			c.panelPixels(mark, 1, blue, blue)
+		}
+		return 1
+	}
+	primary := w.part == generate || w.part == execute || w.part == decode || w.part == accept
 	if primary {
 		bg, edge, fg = blue, blue, white
-	} else if w.part == folder || w.part == enterKey || (w.part == dismiss && v.screen == mixedScreen) {
+	} else if w.part == choosePath || w.part == enterKey || (w.part == dismiss && v.screen == mixedScreen) {
 		edge, fg = blueLine, blue
+	}
+	if w.part == execute && app.cancel != nil {
+		bg, edge = red, red
 	}
 	switch {
 	case d.State&4 != 0: // ODS_DISABLED
 		bg, edge, fg = 0xe9eef5, line, 0x728096
 	case d.State&1 != 0: // ODS_SELECTED
-		if primary {
+		if bg == red {
+			bg, edge = 0x902a36, 0x902a36
+		} else if primary {
 			bg, edge = pressedBlue, pressedBlue
 		} else {
 			bg, edge = 0xdceaff, blue
 		}
 	case d.State&0x40 != 0 || v.hot == w.h:
-		if primary {
+		if bg == red {
+			bg, edge = 0xa3333e, 0xa3333e
+		} else if primary {
 			bg, edge = 0x194cae, 0x194cae
 		} else {
 			bg, edge = blueTint, blueLine
 		}
 	}
-	c.panelPixels(face, 8, bg, edge, false)
+	c.panelPixels(face, 8, bg, edge)
 	if d.State&0x10 != 0 && d.State&4 == 0 && focusBox.w > 0 && focusBox.h > 0 {
 		// Keep keyboard focus visible on both light and dark button faces.
 		ring := uintptr(blue)
 		if primary {
 			ring = white
 		}
-		c.panelPixels(focusBox, 5, bg, ring, false)
+		c.panelPixels(focusBox, 5, bg, ring)
 	}
 	c.text(d.Bounds, get(w.h), w.font, fg)
 	return 1

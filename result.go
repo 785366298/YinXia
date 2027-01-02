@@ -17,7 +17,7 @@ func (d Direction) verb() string {
 
 func (b *Batch) heading(action Direction) string {
 	dirs := b.PlainDirs + b.CipherDirs
-	if b.Plain == 0 && b.Cipher == 0 && dirs == 0 {
+	if b.Plain == 0 && b.Cipher == 0 && (dirs == 0 || b.keepDirs) {
 		return "没有可转换的项目，请核对下方清单"
 	}
 	return fmt.Sprintf("本次%s　明文 %d 个　密文 %d 个　文件夹 %d 个", action.verb(), b.Plain, b.Cipher, dirs)

@@ -170,12 +170,16 @@ func shorten(entries []*Entry, edits map[string]string) bool {
 	}
 	return d.show(d.input)
 }
-func chooseDirection(b *Batch) Direction {
+func chooseDirection(b *Batch, preferred Direction) Direction {
 	d := newDialog("选择本次转换方向", mixedScreen)
 	d.label(formTitle, "同时发现明文和密文", heading, ink, white)
 	d.label(countFiles, fmt.Sprintf("明文文件 %d 个　密文文件 %d 个", b.Plain, b.Cipher), bold, blue, blueTint)
-	d.label(countDirs, fmt.Sprintf("原名文件夹 %d 个　加密名文件夹 %d 个", b.PlainDirs, b.CipherDirs), regular, muted, blueTint)
-	d.label(instructions, "只处理选定方向的项目，其余会跳过。", regular, muted, white)
+	dirs := fmt.Sprintf("原名文件夹 %d 个　加密名文件夹 %d 个", b.PlainDirs, b.CipherDirs)
+	if b.keepDirs {
+		dirs = fmt.Sprintf("保留 %d 个文件夹的名称，方向只按文件判断", b.PlainDirs+b.CipherDirs)
+	}
+	d.label(countDirs, dirs, regular, muted, blueTint)
+	d.label(instructions, "当前选中「"+preferred.verb()+"」。请选择本次方向，其余项目会跳过。", regular, muted, white)
 	d.button(accept, "只加密明文", idConfirm, surface)
 	d.button(dismiss, "只解密密文", idDismiss, surface)
 	cancel := d.button(cancelBatch, "取消整批", 2, surface)

@@ -79,7 +79,7 @@ func TestUIReportsAndCompletionSurvivePostFailure(t *testing.T) {
 	wakes, reported := 0, 0
 	q := uiQueue{window: window, wake: func() error { wakes++; return failed }}
 	busy := true
-	for i := range 256 {
+	for i := range uiDrainLimit {
 		err := q.enqueue(func() {
 			if reported != i {
 				t.Fatal("out of order", reported, i)
@@ -92,7 +92,11 @@ func TestUIReportsAndCompletionSurvivePostFailure(t *testing.T) {
 	}
 	q.enqueue(func() { busy = false }, false)
 	q.drain()
-	if busy || reported != 256 || wakes != 1 {
+	if !busy || reported != uiDrainLimit || wakes != 1 {
+		t.Fatal(busy, reported, wakes)
+	}
+	q.drain() // Next timer tick, even if the original wake failed.
+	if busy || reported != uiDrainLimit || wakes != 1 {
 		t.Fatal(busy, reported, wakes)
 	}
 	shutdown()
@@ -102,5 +106,26 @@ func TestUIReportsAndCompletionSurvivePostFailure(t *testing.T) {
 	q.drain()
 	if busy || wakes != 1 {
 		t.Fatal("queued work after shutdown")
+	}
+}
+
+func TestUIReportsYieldToInput(t *testing.T) {
+	q := uiQueue{window: t.Context(), wake: func() error { return nil }}
+	seen := 0
+	for i := range 2*uiDrainLimit + 1 {
+		if err := q.enqueue(func() {
+			if i != seen {
+				t.Fatal("out of order", i, seen)
+			}
+			seen++
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{uiDrainLimit, 2 * uiDrainLimit, 2*uiDrainLimit + 1} {
+		q.drain()
+		if seen != want {
+			t.Fatal(seen, want)
+		}
 	}
 }

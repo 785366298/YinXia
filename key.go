@@ -18,7 +18,7 @@ import (
 	"unicode"
 )
 
-const version = "1.0.7"
+const version = "1.0.8"
 
 type Key [32]byte
 

@@ -53,18 +53,6 @@ func looksUTF16LE(head []byte) bool {
 	return false
 }
 
-// Only a recognized Shell setting in the correct section authorizes cleanup.
-// A section heading alone, arbitrary INI data or a text excerpt is insufficient.
-func shellSetting(key string) bool {
-	for _, setting := range []string{"iconresource", "iconfile", "iconindex", "infotip",
-		"confirmfileop", "nosharing", "clsid", "clsid2", "uiclsid", "flags"} {
-		if asciiEqualFold(key, setting) {
-			return true
-		}
-	}
-	return false
-}
-
 // Parse the authenticated stage before assigning hidden/system attributes.
 // Check the entire document, including any data following the display name.
 func readDesktopName(ctx context.Context, src io.Reader) (string, error) {
@@ -73,163 +61,171 @@ func readDesktopName(ctx context.Context, src io.Reader) (string, error) {
 	if err != nil && err != io.EOF {
 		return "", err
 	}
-	wide := bytes.HasPrefix(head, []byte{0xff, 0xfe})
-	bomUTF8 := bytes.HasPrefix(head, []byte{0xef, 0xbb, 0xbf})
+	reader := desktopReader{r: r}
 	switch {
-	case wide:
+	case bytes.HasPrefix(head, []byte{0xff, 0xfe}):
+		reader.wide, reader.bom = true, true
 		r.Discard(2)
-	case bomUTF8:
+	case bytes.HasPrefix(head, []byte{0xef, 0xbb, 0xbf}):
+		reader.bom = true
 		r.Discard(3)
 	case bytes.HasPrefix(head, []byte{0xfe, 0xff}):
 		return "", errDesktopEncoding
 	default:
-		wide = looksUTF16LE(head)
+		reader.wide = looksUTF16LE(head)
 	}
 
-	var line []byte
-	var name string
-	var nameErr error
-	var section, inShell, recognized bool
+	var config desktopConfig
 	for {
-		if err := ctx.Err(); err != nil {
-			return "", err
-		}
-		var overflow bool
-		line, overflow, err = readDesktopLine(ctx, r, line[:0], wide)
+		line, err := reader.readLine(ctx)
 		if err == io.EOF {
-			if !recognized {
+			if !config.complete() {
 				return "", errDesktopOrdinary
 			}
-			return name, nameErr
+			return config.name, nil
 		}
 		if err != nil {
 			return "", err
 		}
-		s, err := decodeDesktopLine(line, wide, bomUTF8)
-		if err != nil {
-			return "", err
-		}
-		s = strings.TrimLeft(s, " \t")
-		if strings.HasPrefix(s, ";") || strings.HasPrefix(s, "#") {
-			continue
-		}
-		if s == "" && !overflow {
-			continue
-		}
-		if strings.HasPrefix(s, "[") {
-			s = strings.TrimSpace(s)
-			if overflow || len(s) < 3 || !strings.HasSuffix(s, "]") {
-				return "", errDesktopOrdinary
-			}
-			section = true
-			inShell = asciiEqualFold(s, "[.shellclassinfo]")
-			continue
-		}
-		key, value, ok := strings.Cut(s, "=")
-		key = strings.TrimSpace(key)
-		if !section || !ok || key == "" {
+		if !config.accept(line) {
 			return "", errDesktopOrdinary
 		}
-		if !inShell {
-			continue
-		}
-		if !asciiEqualFold(key, "localizedresourcename") {
-			if shellSetting(key) && strings.TrimSpace(value) != "" {
-				recognized = true
-			}
-			continue
-		}
-		recognized = true
-		if name != "" || nameErr != nil {
-			continue // use the first LocalizedResourceName
-		}
-		if overflow {
-			nameErr = errDesktopLine
-			continue
-		}
-		value = strings.TrimLeft(value, " \t")
-		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-			value = value[1 : len(value)-1]
-		}
-		if value == "" {
-			nameErr = errDesktopEmpty
-		}
-		name = value
 	}
 }
 
-// Bound memory even for an ordinary file with no line breaks. Never use a
-// truncated value as a name or silently accept an incomplete UTF-16 unit.
-func readDesktopLine(ctx context.Context, r *bufio.Reader, line []byte, wide bool) ([]byte, bool, error) {
-	const maxLine = 64 << 10
-	overflow := false
+var (
+	errDesktopOrdinary = errors.New("未识别到完整有效的 Windows 文件夹配置")
+	errDesktopEncoding = errors.New("无法确认 desktop.ini 的文字编码")
+	errDesktopCorrupt  = errors.New("desktop.ini 文字编码损坏")
+	errDesktopLine     = errors.New("desktop.ini 配置行过长")
+)
+
+const maxDesktopLine = 64 << 10
+
+type desktopReader struct {
+	r         *bufio.Reader
+	wide, bom bool
+	line      [maxDesktopLine]byte
+}
+
+func (d *desktopReader) invalidEncoding() error {
+	if d.bom {
+		return errDesktopCorrupt
+	}
+	return errDesktopEncoding
+}
+
+// A code unit is a byte or a little-endian uint16. Distinguish an odd
+// trailing byte from a real read error, which must stop the conversion.
+func (d *desktopReader) readUnit() (rune, error) {
+	lo, err := d.r.ReadByte()
+	if err != nil || !d.wide {
+		return rune(lo), err
+	}
+	hi, err := d.r.ReadByte()
+	if err == io.EOF {
+		return 0, d.invalidEncoding()
+	}
+	return rune(lo) | rune(hi)<<8, err
+}
+
+// The storage limit never resets the decoder. Validate each UTF-16 pair or
+// UTF-8 sequence across reads, even when discarding the entire comment.
+func (d *desktopReader) readLine(ctx context.Context) (string, error) {
+	var high rune
+	var seq [utf8.UTFMax]byte
+	var pending int
+	var started, comment, invalidUTF8 bool
+	var size int64
+	line := d.line[:0]
 	for {
-		lo, err := r.ReadByte()
-		if err == io.EOF && len(line) != 0 {
+		if size%4096 == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		ch, err := d.readUnit()
+		if err == io.EOF && size > 0 {
 			break
 		}
 		if err != nil {
-			return nil, false, err
+			return "", err
 		}
-		var hi byte
-		if wide {
-			hi, err = r.ReadByte()
-			if err == io.EOF {
-				return nil, false, errDesktopEncoding
-			}
-			if err != nil {
-				return nil, false, err
-			}
-		}
-		if hi == 0 && (lo == '\r' || lo == '\n') {
+		if ch == '\r' || ch == '\n' {
 			break
 		}
-		if hi == 0 && lo < ' ' && lo != '\t' {
-			return nil, false, errDesktopEncoding
-		}
-		if len(line) >= maxLine {
-			overflow = true
-			if err := ctx.Err(); err != nil {
-				return nil, false, err
+		if d.wide {
+			size += 2
+			switch {
+			case high != 0:
+				if utf16.DecodeRune(high, ch) == utf8.RuneError {
+					return "", d.invalidEncoding()
+				}
+				high = 0
+			case utf16.IsSurrogate(ch):
+				if ch >= 0xdc00 {
+					return "", d.invalidEncoding()
+				}
+				high = ch
 			}
+		} else {
+			size++
+			if pending > 0 || ch >= utf8.RuneSelf {
+				seq[pending] = byte(ch)
+				pending++
+				if utf8.FullRune(seq[:pending]) {
+					if !utf8.Valid(seq[:pending]) {
+						invalidUTF8 = true
+					}
+					pending = 0
+				}
+			}
+		}
+		if ch < ' ' && ch != '\t' {
+			return "", errDesktopOrdinary
+		}
+		if !started {
+			if ch == ' ' || ch == '\t' {
+				continue
+			}
+			started = true
+			comment = ch == ';' || ch == '#'
+		}
+		if comment || size > maxDesktopLine {
 			continue
 		}
-		line = append(line, lo)
-		if wide {
-			line = append(line, hi)
+		if d.wide {
+			line = binary.LittleEndian.AppendUint16(line, uint16(ch))
+		} else {
+			line = append(line, byte(ch))
 		}
 	}
-	return line, overflow, nil
-}
-
-var errDesktopOrdinary = errors.New("未识别到有效的 Windows 文件夹配置")
-var errDesktopLine = errors.New("显示名所在行过长")
-var errDesktopEncoding = errors.New("无法识别 desktop.ini 的文字编码")
-var errDesktopEmpty = errors.New("显示名为空")
-
-func decodeDesktopLine(line []byte, wide, bomUTF8 bool) (string, error) {
-	if wide {
+	if high != 0 {
+		return "", d.invalidEncoding()
+	}
+	overflow := size > maxDesktopLine
+	if invalidUTF8 || pending != 0 {
+		// Only a complete unmarked setting can be retried with Windows ACP.
+		// Never infer a code page from a truncated or discarded byte sequence.
+		if d.bom || overflow || comment {
+			return "", d.invalidEncoding()
+		}
+		return decodeANSI(line)
+	}
+	if comment {
+		return "", nil
+	}
+	if overflow {
+		return "", errDesktopLine
+	}
+	if d.wide {
 		units := make([]uint16, len(line)/2)
 		for i := range units {
 			units[i] = binary.LittleEndian.Uint16(line[2*i:])
 		}
-		for i := 0; i < len(units); i++ {
-			if utf16.IsSurrogate(rune(units[i])) {
-				if i+1 == len(units) || utf16.DecodeRune(rune(units[i]), rune(units[i+1])) == utf8.RuneError {
-					return "", errDesktopEncoding
-				}
-				i++
-			}
-		}
 		return string(utf16.Decode(units)), nil
 	}
-	if utf8.Valid(line) {
-		return string(line), nil
-	}
-	if bomUTF8 {
-		return "", errDesktopEncoding
-	}
-	return decodeANSI(line)
+	return string(line), nil
 }
 
 // The name and any warning are carried to the directory's result. Resolve
@@ -247,11 +243,8 @@ func (d *desktopName) inspect(ctx context.Context, src io.Reader) error {
 	switch err {
 	case nil:
 		d.config, d.name = true, name
-	case errDesktopEmpty, errDesktopLine:
-		d.config = true
-		d.reject(err.Error())
-	case errDesktopOrdinary, errDesktopEncoding:
-		d.warning = err.Error() + "，已按普通文件保留，请核对文件内容和显示名"
+	case errDesktopOrdinary, errDesktopEncoding, errDesktopCorrupt, errDesktopLine:
+		d.warning = err.Error() + "。疑似普通文件，已保留，请核对"
 	default:
 		return fmt.Errorf("读取 desktop.ini 失败，已保留源密文：%w", err)
 	}

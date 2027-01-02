@@ -22,7 +22,7 @@ const (
 	idForget
 	idFiles
 	idFolder
-	idCancel
+	idExecute
 	idDecode
 	idCopy
 	idReset
@@ -30,6 +30,20 @@ const (
 	idConfirm
 	idDismiss
 	idCopyKey
+	idChoosePath
+	idFileTab
+	idLogTab
+	idSettingsTab
+	idAboutTab
+	idRemoveRows
+	idClearRows
+	idCopyLog
+	idClearLog
+	idEncrypt
+	idDecrypt
+	idFileNames
+	idFolderNames
+	idTable
 )
 
 type widget struct {
@@ -43,6 +57,9 @@ type widget struct {
 type view struct {
 	h                     uintptr
 	screen                screen
+	tab                   part
+	rowImages             uintptr
+	finished, total       int
 	widgets               []widget
 	fonts                 [len(fontSizes)]uintptr
 	scale, preferredScale int
@@ -96,10 +113,8 @@ func (v *view) add(p part, class, text string, id, style uintptr, font int, fg, 
 func (v *view) label(p part, text string, font int, fg, bg uintptr) uintptr {
 	style := uintptr(0x80 | 0x200) // SS_NOPREFIX | SS_CENTERIMAGE
 	switch p {
-	case dropNote, limits:
-		style |= 1 // SS_CENTER
 	case keyState:
-		if v.screen != mainScreen {
+		if v.screen == welcomeScreen {
 			style |= 2 // SS_RIGHT
 		}
 	case progress:
@@ -113,7 +128,11 @@ func (v *view) label(p part, text string, font int, fg, bg uintptr) uintptr {
 	return v.add(p, "STATIC", text, 0, style, font, fg, bg)
 }
 func (v *view) button(p part, text string, id, bg uintptr) uintptr {
-	return v.add(p, "BUTTON", text, id, tabStop|0x0b, buttonFont, ink, bg) // BS_OWNERDRAW
+	font := buttonFont
+	if p == execute {
+		font = actionFont
+	}
+	return v.add(p, "BUTTON", text, id, tabStop|0x0b, font, ink, bg) // BS_OWNERDRAW
 }
 func (v *view) edit(p part, text string, style uintptr) uintptr {
 	font, bg := regular, uintptr(white)
@@ -131,6 +150,7 @@ func (v *view) edit(p part, text string, style uintptr) uintptr {
 	return c
 }
 func (v *view) release() {
+	v.releaseImages()
 	for i, f := range v.fonts {
 		if f != 0 {
 			deleteObject.Call(f)
@@ -142,6 +162,7 @@ func (v *view) reset(s screen) {
 	for _, c := range v.widgets {
 		destroy.Call(c.h)
 	}
+	v.releaseImages()
 	v.widgets = nil
 	v.boxes = nil
 	v.screen = s
@@ -157,13 +178,16 @@ func (v *view) setFonts(scale int) {
 	for i, size := range fontSizes {
 		weight := 400
 		switch i {
-		case bold, heading, dropFont, buttonFont:
+		case bold, heading, actionFont, buttonFont:
 			weight = 600
 		}
 		v.fonts[i], _, _ = gdi.NewProc("CreateFontW").Call(uintptr(-v.px(size)), 0, 0, 0, uintptr(weight), 0, 0, 0, 1, 0, 0, 5, 0, uintptr(unsafe.Pointer(wide("Microsoft YaHei UI"))))
 	}
 	for _, c := range v.widgets {
 		send(c.h, wmSetFont, v.fonts[c.font], 0)
+		if c.part == fileTable {
+			v.tableRowHeight(c.h)
+		}
 		if c.part == items && v.screen == shortenScreen {
 			// Reserve horizontal scrolling for the number, limit and longest
 			// possible Windows path component, including wide characters.
@@ -175,6 +199,16 @@ func (v *view) setFonts(scale int) {
 			deleteObject.Call(f)
 		}
 	}
+}
+
+func (v *view) visible(p part) bool {
+	return v.boxes.visible(v.screen, v.tab, p)
+}
+
+func (v *view) batchProgress(finished, total int) {
+	v.finished, v.total = finished, total
+	r := v.boxes[progressTrack].scaled(v.scale).rect()
+	invalidate.Call(v.h, uintptr(unsafe.Pointer(&r)), 0)
 }
 
 func (v *view) reflow() {
@@ -193,15 +227,25 @@ func (v *view) reflow() {
 	h := (int(r.Bottom)*96 + v.scale/2) / v.scale
 	v.boxes = v.screen.arrange(w, h)
 	for _, c := range v.widgets {
+		if !v.visible(c.part) {
+			showWindow.Call(c.h, 0)
+			continue
+		}
 		b := v.boxes[c.part]
 		if framed(c.part) {
 			b = b.inset(8, 7)
-			if c.part == shortInput {
+			if c.part == pathInput {
+				b = v.boxes[c.part].inset(14, 11)
+			} else if c.part == shortInput {
 				b = v.boxes[c.part].inset(8, 12)
 			}
 		}
 		b = b.scaled(v.scale)
 		moveWindow.Call(c.h, uintptr(b.x), uintptr(b.y), uintptr(b.w), uintptr(b.h), 0)
+		if c.part == fileTable {
+			v.tableWidths(c.h)
+		}
+		showWindow.Call(c.h, 8) // SW_SHOWNA
 	}
 	// Redraw all controls together, including native scrollbars.
 	user.NewProc("RedrawWindow").Call(v.h, 0, 0, 0x485) // FRAME | ALLCHILDREN | ERASE | INVALIDATE
@@ -305,7 +349,7 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 			if event := wp >> 16; event == 0x100 || event == 0x200 || event == 4 || event == 5 {
 				invalidate.Call(h, 0, 0) // Edit or list box gained or lost focus.
 			}
-		case wmStatic, wmEdit, 0x134: // also WM_CTLCOLORLISTBOX
+		case wmStatic, wmEdit, 0x134, 0x135: // also WM_CTLCOLORLISTBOX
 			return v.color(wp, lp)
 		case 0x14: // WM_ERASEBKGND
 			return 1
@@ -351,6 +395,12 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 		}
 	} else if app.h == h {
 		switch msg {
+		case 0x4e: // WM_NOTIFY
+			if lp != 0 && app.table != 0 {
+				if result, handled := app.tableNotify(lp); handled {
+					return result
+				}
+			}
 		case wmDrop:
 			paths, err := dropPaths(wp)
 			if dialog == nil && app.cancel == nil {
@@ -358,7 +408,7 @@ func windowProc(h, msg, wp, lp uintptr) uintptr {
 					warn(h, err.Error())
 					return 0
 				}
-				app.start(paths)
+				app.addPaths(paths)
 			}
 			return 0
 		case wmCommand:
@@ -410,6 +460,7 @@ func main() {
 		warn(0, "隐匣已经打开，请使用现有窗口。")
 		return
 	}
+	initLists()
 	init, _, _ := ole.NewProc("CoInitializeEx").Call(0, 2)
 	if int32(init) >= 0 {
 		defer ole.NewProc("CoUninitialize").Call()

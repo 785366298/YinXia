@@ -152,6 +152,18 @@ func runLoop(h uintptr, modal bool) {
 				v.trackButton(m)
 			}
 		}
+		if !modal && m.Msg == 0x100 && app.screen.workspace() && app.cancel == nil {
+			if m.W == 13 && m.Hwnd == app.pathBox {
+				if strings.TrimSpace(get(app.pathBox)) != "" {
+					app.enterPath()
+				}
+				continue
+			}
+			if m.W == 0x2e && m.Hwnd == app.table {
+				app.removeSelected()
+				continue
+			}
+		}
 		if m.Msg == 0x100 && m.W == 13 && currentView(h).isButton(m.Hwnd) {
 			// An owner-drawn BUTTON need not report DLGC_DEFPUSHBUTTON.
 			// Route Enter only to the focused button, never to a default action.
@@ -292,4 +304,34 @@ func copyText(owner uintptr, s string) error {
 		return err
 	}
 	return nil
+}
+
+// A single keyboard-accessible popup preserves multi-file selection and the
+// native folder chooser without overloading the path edit or the execute button.
+func (a *application) choosePaths() ([]string, error) {
+	menu, _, err := user.NewProc("CreatePopupMenu").Call()
+	if menu == 0 {
+		return nil, err
+	}
+	defer user.NewProc("DestroyMenu").Call(menu)
+	for _, choice := range []struct {
+		id    uintptr
+		label string
+	}{
+		{idFiles, "选择文件（可多选）"}, {idFolder, "选择文件夹"},
+	} {
+		if ok, _, err := user.NewProc("AppendMenuW").Call(menu, 0, choice.id, uintptr(unsafe.Pointer(wide(choice.label)))); ok == 0 {
+			return nil, err
+		}
+	}
+	var r rect
+	windowRect.Call(a.picker, uintptr(unsafe.Pointer(&r)))
+	id, _, _ := user.NewProc("TrackPopupMenu").Call(menu, 0x188, uintptr(r.Right), uintptr(r.Bottom), 0, a.h, 0)
+	switch id {
+	case idFiles:
+		return chooseFiles(a.h)
+	case idFolder:
+		return chooseFolder(a.h)
+	}
+	return nil, nil
 }

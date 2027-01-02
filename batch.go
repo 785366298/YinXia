@@ -32,15 +32,21 @@ type Entry struct {
 	head       header
 }
 type Batch struct {
-	entries               []*Entry // children before parents
+	entries               []*Entry          // children before parents
+	selections            map[string]*Entry // selected paths, including aliases and nested selections
+	keepDirs              bool              // process files only, leaving every directory name untouched
 	Plain, Cipher         int
 	PlainDirs, CipherDirs int
 }
 
 func (b *Batch) choice() (Direction, bool) {
-	p, c := b.Plain+b.PlainDirs, b.Cipher+b.CipherDirs
-	if p == 0 && c > 0 {
-		return Decrypt, false
+	p, c := b.Plain, b.Cipher
+	if !b.keepDirs {
+		p += b.PlainDirs
+		c += b.CipherDirs
+	}
+	if c > p {
+		return Decrypt, p > 0
 	}
 	// When both counts are zero, prepare still needs a valid direction
 	// to build the list of failures and skips. The heading omits it.
@@ -160,15 +166,16 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 	sep := string(filepath.Separator)
 	sort.SliceStable(roots, func(i, j int) bool { return strings.Count(roots[i], sep) < strings.Count(roots[j], sep) })
 	b := new(Batch)
-	seen := map[string]bool{}
+	seen := map[string]*Entry{}
 	byName := selectionIndex{}
 	var scan func(string, *Entry)
 	scan = func(path string, parent *Entry) {
-		if ctx.Err() != nil || seen[path] {
+		if ctx.Err() != nil || seen[path] != nil {
 			return
 		}
-		seen[path] = true
+		selected := path
 		e := &Entry{Path: path, parent: parent}
+		seen[selected] = e
 		defer func() {
 			if e == nil {
 				return
@@ -235,6 +242,7 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 					prior.parent = parent
 					parent.children = append(parent.children, prior)
 				}
+				seen[selected] = prior
 				e = nil
 				return
 			}
@@ -285,6 +293,10 @@ func collect(ctx context.Context, paths []string, protect Protection) (*Batch, e
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	b.selections = make(map[string]*Entry, len(roots))
+	for _, root := range roots {
+		b.selections[root] = seen[root]
 	}
 	return b, nil
 }
@@ -353,7 +365,7 @@ func (e *Entry) inspect() error {
 func (b *Batch) longNames() []*Entry {
 	var list []*Entry
 	for _, e := range b.entries {
-		if e.problem == nil && e.Action == Encrypt && len(filepath.Base(e.Path)) > limit(e.Dir) {
+		if !(e.Dir && b.keepDirs) && e.problem == nil && e.Action == Encrypt && len(filepath.Base(e.Path)) > limit(e.Dir) {
 			list = append(list, e)
 		}
 	}
@@ -374,6 +386,7 @@ func (j *job) hasConflict() bool {
 }
 
 type Plan struct {
+	keepDirs       bool
 	jobs           []*job
 	Conflicts      []string // source paths, one per conflicting job
 	recoveryGroups int
@@ -589,7 +602,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 	if k == nil || action != Encrypt && action != Decrypt {
 		return nil, errors.New("请先设置密钥并选择转换方向")
 	}
-	plan := &Plan{action: action, key: k, fingerprint: k.fingerprint()}
+	plan := &Plan{keepDirs: b.keepDirs, action: action, key: k, fingerprint: k.fingerprint()}
 	targets := nameIndex{}
 	recoveries := nameIndex{}
 	proposed := nameIndex{}
@@ -600,7 +613,7 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 		}
 		j := &job{Entry: e, problem: e.problem}
 		plan.jobs = append(plan.jobs, j)
-		if j.problem != nil || e.Action != action {
+		if j.problem != nil || e.Action != action || e.Dir && b.keepDirs {
 			continue
 		}
 		name := filepath.Base(e.Path)
@@ -655,6 +668,8 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
+			// Even a retained encrypted folder still has a recovery name.
+			// Do not create a file that would conflict with it on a later restore.
 			if j.Action != Decrypt || j.problem != nil {
 				continue
 			}

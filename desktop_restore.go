@@ -26,7 +26,7 @@ type pendingRestore struct {
 
 func (p *Plan) desktopRestores() desktopRestore {
 	var restore desktopRestore
-	if p.action != Decrypt {
+	if p.action != Decrypt || p.keepDirs {
 		return restore
 	}
 	eligible := func(j *job) bool {
@@ -131,21 +131,21 @@ func (f *pendingRestore) finish(ctx context.Context, k *Key, j *job, renamed map
 	src := filepath.Join(dir, filepath.Base(j.Path))
 	r.Target = filepath.Join(dir, filepath.Base(j.target))
 	var err error
-	if !complete {
+	if !complete && ctx.Err() != nil {
+		err = ctx.Err()
+	} else if !complete {
 		err = errors.New("文件夹未能完成改名，已保留源密文和已恢复内容")
 	} else {
 		err = f.commit(ctx, k, j, dir, src, &r)
 	}
 	if err != nil {
-		r.Status, r.Err = Failure, err
+		r.Err = err
 		if r.Withdrawal == NoWithdrawal && r.Verification == Verified && !unchanged(r.Target, f.info) {
 			r.Verification = UnknownIdentity
 		}
-		if ctx.Err() != nil && (canceledOnly(err) || !complete) {
-			r.Status = Skipped
+		if canceledOnly(err) {
 			r.Detail = "已取消，源密文保留。"
-		}
-		if !canceledOnly(err) {
+		} else {
 			r.Detail += err.Error() + "。"
 		}
 		r.Detail += "请核对源密文路径 " + src
@@ -157,6 +157,11 @@ func (f *pendingRestore) finish(ctx context.Context, k *Key, j *job, renamed map
 			} else {
 				r.Detail += "。desktop.ini 未删除，已设置隐藏和系统属性"
 			}
+		}
+		// Decide only after joining any attribute failure with the cancellation.
+		r.Status = Failure
+		if canceledOnly(r.Err) {
+			r.Status = Skipped
 		}
 	} else if f.desktop.isConfig() {
 		r.Detail = "已删除整个 desktop.ini"

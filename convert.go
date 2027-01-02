@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 )
 
+const keptDirectory = "按设置保留文件夹名，只处理其中的文件"
+
 type Summary struct{ OK, Failed, Skipped int }
 
 func (s Summary) String() string {
@@ -20,6 +22,7 @@ func (s Summary) String() string {
 type Options struct {
 	Chunk         int
 	SkipConflicts bool
+	StartFile     func(string)
 	Progress      progressFunc
 	Report        func(Result)
 }
@@ -87,6 +90,8 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			r.Status, r.Detail = Skipped, j.conflictDetail()
 		case blocked[j.Entry]:
 			r.Status, r.Detail = Skipped, "内部有失败、冲突或待核实的项目，保留文件夹原名"
+		case j.Dir && p.keepDirs:
+			r.Status, r.Detail = Skipped, keptDirectory
 		case j.Action != p.action:
 			r.Status, r.Detail = Skipped, "与本次转换方向不同"
 		case j.Dir:
@@ -110,6 +115,9 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			}
 		default:
 			hold := restore.files[j.Entry]
+			if opt.StartFile != nil {
+				opt.StartFile(j.Path)
+			}
 			err = j.convert(ctx, k, opt, &r, hold)
 			if err == nil && hold != nil {
 				renamed[j.Entry] = r.Target

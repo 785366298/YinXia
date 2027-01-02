@@ -45,11 +45,22 @@ func (q *uiQueue) enqueue(fn func(), interactive bool) error {
 	return err
 }
 
+// Leave a long burst of reports for subsequent timer ticks so the UI thread
+// can handle paint, tab switches and cancellation between chunks. Completion
+// is queued last and keeps the batch timer alive until all reports are shown.
+const uiDrainLimit = 256
+
 func (q *uiQueue) drain() {
 	q.mu.Lock()
 	work := q.pending
-	q.pending = nil
+	if len(work) > uiDrainLimit {
+		work = work[:uiDrainLimit]
+		q.pending = q.pending[uiDrainLimit:]
+	} else {
+		q.pending = nil
+	}
 	q.mu.Unlock()
+	defer clear(work)
 	for _, fn := range work {
 		if q.window.Err() != nil {
 			return

@@ -193,6 +193,33 @@ func TestV106Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.7 converter, key 00..1f, 8-byte chunks.
+// This ordinary draft used to be lost on whole-directory decryption.
+func TestV107Compatibility(t *testing.T) {
+	const folder = "yx-hAdWAppxI54kReYvhand5kJ8cFZVSL_6mEdH9mNYLmg5rA"
+	const file = "yx-xm-A7KwMdzm8PAlmSzFWH9no6jruGHEvPg8M6WT5smrEDLXrp0KM.yinxia"
+	const data = "WUlOWElBDQoBZAqDPAR4TupanPyzpREdNQAAAAgAAAAAAAAAQT55eC14bS1BN0t3TWR6bThQQWxtU3pGV0g5bm82anJ1R0hFdlBnOE02V1Q1c21yRURMWHJwMEtNLnlpbnhpYXR9QQYBGXweuD1Ovsry2hvyns/DmYzu/HBSvTV+s98WSLTkUhF/3+dgsuiTJo5szGJ/Y68gNUImhpSDr6rnLinrvG0tr/vuZPVYE3ZoNWJNZ3186bQU0mN9EuDGyYWVFOtFKb+PLhKsnDfRzq5+iRaBu9Ty72lGJo5WZn/YBWAr08E38q9eHiFjITyDBDgRBeBP8E0H18778/0UP6CoyfZCIP+Aaj+ZgJprfkfc5X1puNCaPjCtNORy1/5EUQbRZscflsDbIa81Nzg6/5fRjS/J"
+	const draft = "[.ShellClassInfo]\r\nIconIndex=待填写\r\n[笔记]\r\n草稿=保留\r\n"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "手稿\r\ndesktop.ini" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "手稿", desktopFile) || string(read(t, path)) != draft {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {

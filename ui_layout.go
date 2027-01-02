@@ -47,7 +47,7 @@ func (s screen) size() (w, h int) {
 	case welcomeScreen:
 		return 672, 342
 	case mainScreen, noKeyScreen:
-		return 900, 736
+		return 924, 650
 	case saveScreen:
 		return 668, 348
 	case inputScreen:
@@ -67,7 +67,7 @@ func (s screen) size() (w, h int) {
 
 func (s screen) minimum() (int, int) {
 	if s.workspace() {
-		return 760, 620
+		return 736, 560
 	}
 	return s.size()
 }
@@ -97,15 +97,30 @@ const (
 	enterKey
 	caution
 	risk
-	dropZone
-	dropIcon
-	dropTitle
-	dropNote
-	files
-	folder
-	stop
+	pathInput
+	choosePath
+	workCard
+	fileTab
+	logTab
+	settingsTab
+	aboutTab
+	fileTable
+	removeRows
+	clearRows
+	copyLog
+	clearLog
+	deletion
+	encryptMode
+	decryptMode
+	fileNames
+	folderNames
+	execute
 	limits
-	namesCard
+	aboutStart
+	aboutDirection
+	aboutFolders
+	aboutKey
+	aboutLog
 	namesTitle
 	namesHint
 	decode
@@ -115,9 +130,8 @@ const (
 	outputTitle
 	nameInput
 	nameOutput
-	logCard
-	logTitle
 	progress
+	progressTrack
 	logText
 	formCard
 	formTitle
@@ -139,71 +153,107 @@ const (
 
 type layout map[part]uiBox
 
-func (s screen) arrange(w, h int) layout {
+func (l layout) visible(s screen, tab, p part) bool {
+	_, present := l[p]
+	return present && (!s.workspace() || p.page() == 0 || p.page() == tab)
+}
+
+// Controls stay alive on tab changes. A hidden control does not participate
+// in painting, focus navigation or hit testing on the other pages.
+func (p part) page() part {
+	switch p {
+	case fileTable, removeRows, clearRows:
+		return fileTab
+	case logText, copyLog, clearLog:
+		return logTab
+	case badge, keyState, forget, generate, enterKey, caution, risk, namesTitle, namesHint, decode, copyNames, clearNames, inputTitle, outputTitle, nameInput, nameOutput:
+		return settingsTab
+	case logo, brand, release, limits, aboutStart, aboutDirection, aboutFolders, aboutKey, aboutLog:
+		return aboutTab
+	}
+	return 0
+}
+
+func (s screen) workspaceLayout(w, h int) layout {
 	l := layout{}
-	if s == welcomeScreen || s.workspace() {
+	l[pathInput] = uiBox{24, 20, w - 196, 44}
+	l[choosePath] = uiBox{w - 160, 20, 136, 44}
+	card := uiBox{24, 80, w - 48, h - 230}
+	l[workCard] = card
+	x, right := card.x+20, card.right()-20
+	for i, p := range []part{fileTab, logTab, settingsTab, aboutTab} {
+		l[p] = uiBox{x - 10 + i*100, card.y + 4, 100, 50}
+	}
+	for _, p := range []part{removeRows, copyLog} {
+		l[p] = uiBox{right - 210, card.y + 11, 100, 34}
+	}
+	for _, p := range []part{clearRows, clearLog} {
+		l[p] = uiBox{right - 100, card.y + 11, 100, 34}
+	}
+	y, end := card.y+70, card.bottom()-18
+	l[fileTable] = uiBox{card.x + 1, card.y + 55, card.w - 2, card.h - 64}
+	l[logText] = uiBox{x, y, right - x, end - y}
+
+	l[keyState] = uiBox{x, y, 240, 36}
+	if s == mainScreen {
+		l[badge] = uiBox{x, y, 322, 36}
+		l[keyState] = uiBox{x + 32, y + 2, 278, 32}
+		l[forget] = uiBox{right - 108, y, 108, 36}
+	} else {
+		l[generate] = uiBox{right - 260, y, 118, 36}
+		l[enterKey] = uiBox{right - 132, y, 132, 36}
+	}
+	l[caution] = uiBox{x, y + 48, right - x, 38}
+	l[risk] = uiBox{x + 40, y + 50, right - x - 50, 34}
+	y += 100
+	l[namesTitle] = uiBox{x, y, 102, 36}
+	l[namesHint] = uiBox{x + 108, y, right - x - 422, 36}
+	l[decode] = uiBox{right - 304, y, 104, 36}
+	l[copyNames] = uiBox{right - 190, y, 104, 36}
+	l[clearNames] = uiBox{right - 76, y, 76, 36}
+	mid := w / 2
+	l[inputTitle] = uiBox{x, y + 40, mid - 8 - x, 24}
+	l[outputTitle] = uiBox{mid + 8, y + 40, right - mid - 8, 24}
+	l[nameInput] = uiBox{x, y + 68, mid - 8 - x, end - y - 68}
+	l[nameOutput] = uiBox{mid + 8, y + 68, right - mid - 8, end - y - 68}
+
+	y = card.y + 74 + min(24, (h-560)/5)
+	l[logo] = uiBox{x + 4, y, 44, 44}
+	l[brand] = uiBox{x + 62, y, 152, 44}
+	l[release] = uiBox{x + 218, y, 104, 44}
+	for i, p := range []part{aboutStart, aboutDirection, aboutFolders, aboutLog, aboutKey, limits} {
+		l[p] = uiBox{x + 4, y + 58 + i*min(39, 29+(h-560)/10), right - x - 8, 28}
+	}
+
+	l[deletion] = uiBox{26, h - 145, 320, 30}
+	l[progress] = uiBox{356, h - 145, w - 382, 30}
+	l[progressTrack] = uiBox{card.x, h - 113, card.w, 3}
+	l[encryptMode] = uiBox{28, h - 108, 88, 32}
+	l[decryptMode] = uiBox{126, h - 108, 88, 32}
+	l[fileNames] = uiBox{w - 350, h - 108, 174, 32}
+	l[folderNames] = uiBox{w - 152, h - 108, 128, 32}
+	l[execute] = uiBox{24, h - 68, w - 48, 48}
+	return l
+}
+
+func (s screen) arrange(w, h int) layout {
+	if s.workspace() {
+		return s.workspaceLayout(w, h)
+	}
+	l := layout{}
+	if s == welcomeScreen {
 		l[topBar] = uiBox{0, 0, w, 68}
 		l[logo] = uiBox{24, 16, 36, 36}
 		l[brand] = uiBox{70, 13, 144, 42}
 		l[release] = uiBox{216, 16, 76, 36}
-		l[caution] = uiBox{24, 80, w - 48, 36}
-		switch s {
-		case welcomeScreen:
-			l[keyState] = uiBox{w - 220, 16, 196, 36}
-			l[formCard] = uiBox{24, 88, w - 48, 174}
-			l[formTitle] = uiBox{44, 106, w - 88, 34}
-			l[instructions] = uiBox{44, 144, w - 88, 26}
-			l[generate] = uiBox{w/2 - 230, 192, 222, 44}
-			l[enterKey] = uiBox{w/2 + 8, 192, 222, 44}
-			l[caution] = uiBox{24, 278, w - 48, 40}
-		case mainScreen:
-			l[badge] = uiBox{w - 454, 16, 314, 36}
-			l[keyState] = uiBox{w - 424, 18, 276, 32}
-			l[forget] = uiBox{w - 128, 16, 104, 36}
-		case noKeyScreen:
-			l[keyState] = uiBox{w - 430, 16, 130, 36}
-			l[generate] = uiBox{w - 284, 16, 118, 36}
-			l[enterKey] = uiBox{w - 156, 16, 132, 36}
-		}
-		b := l[caution]
-		l[risk] = uiBox{b.x + 40, b.y + 2, b.w - 52, b.h - 4}
-		if s == welcomeScreen {
-			return l
-		}
-
-		_, mh := s.minimum()
-		spare := max(0, h-mh)
-		extra := min(40, spare/4)
-		drop := uiBox{24, 128, w - 48, 140 + extra}
-		l[dropZone] = drop
-		top := drop.y + 16 + extra/2
-		l[dropIcon] = uiBox{w/2 - 130, top + 2, 26, 26}
-		l[dropTitle] = uiBox{w/2 - 92, top, 246, 30}
-		l[dropNote] = uiBox{44, top + 34, w - 88, 24}
-		l[files] = uiBox{w/2 - 189, top + 70, 118, 38}
-		l[folder] = uiBox{w/2 - 61, top + 70, 132, 38}
-		l[stop] = uiBox{w/2 + 81, top + 70, 108, 38}
-		l[limits] = uiBox{24, drop.bottom() + 2, w - 48, 30}
-
-		names := uiBox{24, drop.bottom() + 36, w - 48, 168 + min(200, (spare-extra)*2/5)}
-		l[namesCard] = names
-		x, y, right := names.x+20, names.y+12, names.right()-20
-		l[namesTitle] = uiBox{x, y, 104, 36}
-		l[namesHint] = uiBox{x + 110, y, right - x - 424, 36}
-		l[decode] = uiBox{right - 304, y, 104, 36}
-		l[copyNames] = uiBox{right - 190, y, 104, 36}
-		l[clearNames] = uiBox{right - 76, y, 76, 36}
-		mid := w / 2
-		l[inputTitle] = uiBox{x, y + 40, mid - 8 - x, 24}
-		l[outputTitle] = uiBox{mid + 8, y + 40, right - mid - 8, 24}
-		l[nameInput] = uiBox{x, y + 68, mid - 8 - x, names.h - 96}
-		l[nameOutput] = uiBox{mid + 8, y + 68, right - mid - 8, names.h - 96}
-
-		y = names.bottom() + 12
-		l[logCard] = uiBox{24, y, w - 48, h - y - 16}
-		l[logTitle] = uiBox{x, y + 8, 96, 32}
-		l[progress] = uiBox{x + 112, y + 8, right - x - 112, 32}
-		l[logText] = uiBox{x, y + 56, right - x, h - y - 84}
+		l[keyState] = uiBox{w - 220, 16, 196, 36}
+		l[formCard] = uiBox{24, 88, w - 48, 174}
+		l[formTitle] = uiBox{44, 106, w - 88, 34}
+		l[instructions] = uiBox{44, 144, w - 88, 26}
+		l[generate] = uiBox{w/2 - 230, 192, 222, 44}
+		l[enterKey] = uiBox{w/2 + 8, 192, 222, 44}
+		l[caution] = uiBox{24, 278, w - 48, 40}
+		l[risk] = uiBox{64, 280, w - 100, 36}
 		return l
 	}
 

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/iotest"
@@ -47,42 +49,80 @@ func TestDesktopShortName(t *testing.T) {
 	}
 }
 
+func checkDesktopPreserved(t *testing.T, data []byte, reason string) {
+	t.Helper()
+	k := newKey()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "Disk")
+	path := sample(t, filepath.Join(root, desktopFile), data)
+	auto(t, k, root, 2, 4096)
+	enc := only(t, dir)
+	log := run(t, prepare(t, scan(t, enc), k, Decrypt, nil), k, Options{}, Summary{OK: 2})
+	if only(t, dir) != root || only(t, root) != path || !bytes.Equal(read(t, path), data) {
+		t.Fatal("lost or changed ordinary file", log)
+	}
+	file := log[0]
+	if !file.Plaintext || file.Target != path || file.Verification != Verified ||
+		file.Withdrawal != NoWithdrawal || !strings.Contains(file.line(), "疑似普通文件，已保留，请核对") ||
+		!strings.Contains(file.Detail, reason) || strings.Contains(file.line()+log[1].line(), "删除") {
+		t.Fatal(log)
+	}
+}
+
 func TestDesktopOrdinaryRoundTrip(t *testing.T) {
+	const section = "[.ShellClassInfo]\n"
 	for _, tc := range []struct {
 		label string
 		data  []byte
-		check bool
 	}{
-		{"empty", nil, false},
-		{"document", []byte("普通文档\n含 [.ShellClassInfo] 示例"), false},
-		{"binary", bytes.Repeat([]byte{1, 2, 0, 0xff}, 20000), false},
-		{"otherSection", []byte("[other]\nLocalizedResourceName=不要改名"), false},
-		{"sectionOnly", []byte("[.ShellClassInfo]\n;comment"), false},
-		{"otherKey", []byte("[.ShellClassInfo]\nNotes=保留"), false},
-		{"mixedText", []byte(desktopSection + "示例\n这是笔记"), false},
-		{"badSurrogate", append(wideINI(desktopSection+"text"), 0, 0xd8), true},
-		{"truncatedWide", append(wideINI(desktopSection+"名字\r\n"), 'X'), true},
-		{"unknownWide", []byte{0, '[', 0, '.', 0, 'S', 0, ']'}, true},
-		{"wideNoConfig", wideINI(";注释\r\n[other]\nkey=value")[2:], true},
+		{"empty", nil},
+		{"document", []byte("普通文档\n含 [.ShellClassInfo] 示例")},
+		{"binary", bytes.Repeat([]byte{1, 2, 0, 0xff}, 20000)},
+		{"otherSection", []byte("[other]\nLocalizedResourceName=不要改名")},
+		{"sectionOnly", []byte("[.ShellClassInfo]\n;comment")},
+		{"otherKey", []byte("[.ShellClassInfo]\nNotes=保留")},
+		{"mixedText", []byte(desktopSection + "示例\n这是笔记")},
+		{"badSurrogate", append(wideINI(desktopSection+"text"), 0, 0xd8)},
+		{"truncatedWide", append(wideINI(desktopSection+"名字\r\n"), 'X')},
+		{"unknownWide", []byte{0, '[', 0, '.', 0, 'S', 0, ']'}},
+		{"wideNoConfig", wideINI(";注释\r\n[other]\nkey=value")[2:]},
+		{"blank", []byte(desktopSection + "\r\n")},
+		{"badCharacter", []byte(desktopSection + "a:b")},
+		{"device", []byte(desktopSection + "Nul.txt")},
+		{"path", []byte(desktopSection + "../escape")},
+		{"trailingSpace", []byte(desktopSection + "Folder ")},
+		{"reserved", []byte(desktopSection + ".yinxia-tmp-demo")},
+		{"long", []byte(desktopSection + strings.Repeat("中", 54))},
+		{"largeLine", []byte(desktopSection + strings.Repeat("x", 70<<10))},
+		{"indexDraftWithNotes", []byte(section + "IconIndex=待填写\n[笔记]\n内容=草稿")},
+		{"indexDraft", []byte(section + "IconIndex=待填写")},
+		{"flagsDraft", []byte(section + "Flags=草稿")},
+		{"blankDraft", []byte(desktopSection + "\n[笔记]\n内容=草稿")},
+		{"placeholder", []byte(desktopSection + "待填写")},
+		{"emptyQuotes", []byte(desktopSection + "\"   \"")},
+		{"withNotes", wideINI(desktopSection + "中文名\r\n[笔记]\r\n内容=保留")},
+		{"withUnknownKey", []byte(desktopSection + "中文名\nNote=保留")},
+		{"withInvalidFlags", []byte(desktopSection + "中文名\nFlags=草稿")},
+		{"withInvalidIndex", []byte(desktopSection + "中文名\nIconResource=x.ico,0\nIconIndex=草稿")},
+		{"withEmptyName", []byte(section + "IconResource=x.ico,0\nLocalizedResourceName=  ")},
+		{"duplicateName", []byte(desktopSection + "中文名\nlocalizedresourcename=另一个")},
+		{"badReference", []byte(desktopSection + "@todo")},
+		{"indexOnly", []byte(section + "IconIndex=1")},
+		{"iconFileOnly", []byte(section + "IconFile=keep.ico")},
+		{"badIcon", []byte(section + "IconResource=待填写,0")},
+		{"badIconPath", []byte(section + "IconResource=bad?.ico,1")},
+		{"indexOverflow", []byte(section + "IconResource=x.ico\nIconIndex=2147483648")},
+		{"badInlineIndex", []byte(section + "IconResource=foo.ico,待填写")},
+		{"conflictingIndices", []byte(section + "IconResource=foo.ico,0\nIconIndex=1")},
+		{"orphanIndex", []byte(desktopSection + "中文名\nIconIndex=0")},
+		{"hiddenAfterSpaces", []byte(desktopSection + "中文名\n" + strings.Repeat(" ", 65536) + "记录=保留;备注")},
+		{"onlyInfoTip", []byte(section + "InfoTip=保留笔记")},
+		{"otherBeforeShell", []byte("[other]\nLocalizedResourceName=错\r\n" + desktopSection + "DISK")},
+		{"otherAfterIcon", []byte(section + "IconResource=foo.ico,1\n[other]\nLocalizedResourceName=别处")},
+		{"invalidView", []byte(desktopSection + "照片\n[ViewState]\nMode=草稿")},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			k := newKey()
-			dir := t.TempDir()
-			root := filepath.Join(dir, "Disk")
-			path := sample(t, filepath.Join(root, desktopFile), tc.data)
-			auto(t, k, root, 2, 4096)
-			enc := only(t, dir)
-			log := run(t, prepare(t, scan(t, enc), k, Decrypt, nil), k, Options{}, Summary{OK: 2})
-			if only(t, dir) != root || only(t, root) != path || !bytes.Equal(read(t, path), tc.data) {
-				t.Fatal("lost or changed ordinary file", log)
-			}
-			for _, r := range log {
-				if r.Withdrawal != NoWithdrawal || strings.Contains(r.line(), "删除") ||
-					(r.Plaintext && (r.Target != path || r.Verification != Verified || !strings.Contains(r.Detail, "普通文件") ||
-						tc.check && !strings.Contains(r.Detail, "核对"))) {
-					t.Fatal(r)
-				}
-			}
+			checkDesktopPreserved(t, tc.data, "")
 		})
 	}
 }
@@ -123,20 +163,19 @@ func TestDesktopRoundTrip(t *testing.T) {
 		{"noBOMSpacedComment", wideINI(" ; 中文注释\r\n  " + desktopSection + "旅行照片")[2:], "旅行照片", desktopSuccess},
 		{"BOMChineseComment", wideINI(";中文注释\r\n" + desktopSection + "旅行照片"), "旅行照片", desktopSuccess},
 		{"noBOMLongComment", wideINI(";" + strings.Repeat("中", 40000) + "\n" + desktopSection + "照片")[2:], "照片", desktopSuccess},
-		{"UTF8", []byte(desktopSection + "中文=名称\nIconFile=keep.ico"), "中文=名称", desktopSuccess},
-		{"case", []byte("\xef\xbb\xbf[other]\nLocalizedResourceName=错\r\n[.shellclassInfo]\r\n; comment\n localizedresourcename = \"DISK\"\n"), "DISK", desktopSuccess},
+		{"UTF8", []byte(desktopSection + "中文=名称\nIconFile=keep.ico\nIconIndex=0"), "中文=名称", desktopSuccess},
+		{"case", []byte("\xef\xbb\xbf[.shellclassInfo]\r\n; comment\n localizedresourcename = \"DISK\"\n"), "DISK", desktopSuccess},
 		{"same", []byte(desktopSection + "Disk\r\nInfoTip=内容"), "Disk", "保留原文件夹名"},
-		{"icons", []byte("[.ShellClassInfo]\nIconResource=foo,1\n[other]\nLocalizedResourceName=别处"), "Disk", "保留原文件夹名"},
-		{"blank", []byte(desktopSection + "\r\n"), "Disk", "显示名为空"},
+		{"nameOnly", []byte(desktopSection + "中文名"), "中文名", desktopSuccess},
+		{"icons", []byte("[.ShellClassInfo]\nIconResource=keep.ico,0"), "Disk", "保留原文件夹名"},
+		{"iconWithPath", []byte("[.ShellClassInfo]\nIconResource=\"C:\\My Icons\\keep.ico\",0\nIconIndex=0"), "Disk", "保留原文件夹名"},
+		{"iconIndex", []byte("[.ShellClassInfo]\nIconResource=%SystemRoot%\\system32\\shell32.dll\nIconIndex=-123"), "Disk", "保留原文件夹名"},
+		{"legacyIcon", []byte("[.ShellClassInfo]\nIconIndex=0\nIconFile=keep.ico"), "Disk", "保留原文件夹名"},
 		{"resource", wideINI(desktopSection + "@yinxia-nonexistent-test.dll,-142"), "Disk", "无法解析资源引用，显示名可能变回磁盘名"},
-		{"badCharacter", []byte(desktopSection + "a:b"), "Disk", "名称不合法"},
-		{"device", []byte(desktopSection + "Nul.txt"), "Disk", "保留设备名"},
-		{"path", []byte(desktopSection + "../escape"), "Disk", "名称不合法"},
-		{"trailingSpace", []byte(desktopSection + "Folder "), "Disk", "名称不合法"},
-		{"reserved", []byte(desktopSection + ".yinxia-tmp-demo"), "Disk", "暂存文件"},
-		{"long", []byte(desktopSection + strings.Repeat("中", 54)), "Disk", "名称过长"},
 		{"limit", []byte(desktopSection + strings.Repeat("a", maxDirName)), strings.Repeat("a", maxDirName), desktopSuccess},
-		{"largeLine", []byte(desktopSection + strings.Repeat("x", 70<<10)), "Disk", "所在行过长"},
+		{"UTF16CrossBoundary", wideINI(";" + strings.Repeat("中", 32766) + "🌸\r\n" + desktopSection + "跨界"), "跨界", desktopSuccess},
+		{"UTF8CrossBoundary", []byte("\xef\xbb\xbf;" + strings.Repeat("a", 65534) + "中\n" + desktopSection + "跨界"), "跨界", desktopSuccess},
+		{"UTF8LongChinese", []byte(";" + strings.Repeat("中文", 40000) + "\n" + desktopSection + "照片"), "照片", desktopSuccess},
 		{"longComment", []byte(";" + strings.Repeat("x", 70<<10) + "\n" + desktopSection + "名"), "名", desktopSuccess},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,6 +216,40 @@ func TestDesktopRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDesktopLongLineEncoding(t *testing.T) {
+	const head = desktopSection + "中文名\r\n;"
+	for _, n := range []int{65535, 65536, 70000} {
+		t.Run("UTF8/"+strconv.Itoa(n), func(t *testing.T) {
+			data := []byte("\xef\xbb\xbf" + head + strings.Repeat("a", n-1) + "\xff")
+			checkDesktopPreserved(t, data, "编码损坏")
+		})
+	}
+	wide := wideINI(head + strings.Repeat("中", 34999))
+	t.Run("UTF16/70000", func(t *testing.T) {
+		checkDesktopPreserved(t, append(wide, 0x00, 0xd8), "编码损坏")
+	})
+	t.Run("UTF16/lowSurrogate", func(t *testing.T) {
+		checkDesktopPreserved(t, append(wide, 0x00, 0xdc, '\n', 0), "编码损坏")
+	})
+	t.Run("UTF8/incomplete", func(t *testing.T) {
+		checkDesktopPreserved(t, []byte("\xef\xbb\xbf"+head+strings.Repeat("中", 30000)+"\xe4\xb8\n"), "编码损坏")
+	})
+	t.Run("noBOM/unknown", func(t *testing.T) {
+		checkDesktopPreserved(t, []byte(head+strings.Repeat("a", 69999)+"\xff"), "无法确认")
+	})
+	t.Run("UTF16/65536", func(t *testing.T) {
+		data := wideINI(head + strings.Repeat("a", 32767))
+		checkDesktopPreserved(t, append(data, 0x00, 0xd8, '\r', 0), "编码损坏")
+	})
+	t.Run("UTF16/noBOM", func(t *testing.T) {
+		checkDesktopPreserved(t, append(wide[2:], 0x00, 0xd8), "无法确认")
+	})
+	t.Run("UTF8/multipleBuffers", func(t *testing.T) {
+		data := []byte("\xef\xbb\xbf" + head + strings.Repeat("中", 70000) + "\xf0\x80\x80\x80\n")
+		checkDesktopPreserved(t, data, "编码损坏")
+	})
+}
+
 func TestDesktopResourceResolution(t *testing.T) {
 	const ref = "@%SystemRoot%\\system32\\shell32.dll,-21770"
 	for _, tc := range []struct{ resolved, want, detail string }{
@@ -211,6 +284,13 @@ func TestDesktopReadFailure(t *testing.T) {
 		if name != "" || !errors.Is(err, iotest.ErrTimeout) {
 			t.Fatal(name, err)
 		}
+	}
+	// An I/O failure in a discarded suffix is not an encoding warning.
+	long := strings.NewReader(desktopSection + "名字\n;" + strings.Repeat("中", 70000))
+	src := io.MultiReader(long, iotest.ErrReader(iotest.ErrTimeout))
+	var d desktopName
+	if err := d.inspect(t.Context(), src); !errors.Is(err, iotest.ErrTimeout) || d.isConfig() {
+		t.Fatal(d, err)
 	}
 }
 
@@ -372,12 +452,16 @@ func TestDesktopUntrustedInput(t *testing.T) {
 }
 
 func TestDesktopCleanupFailure(t *testing.T) {
-	for _, mode := range []string{"readOnly", "replaced", "sameMetadata", "cancel"} {
+	for _, mode := range []string{"readOnly", "replaced", "sameMetadata", "cancel", "cancelReplaced", "cancelOrdinary"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			k := newKey()
 			root := filepath.Join(dir, "folder")
-			sample(t, filepath.Join(root, desktopFile), []byte(desktopSection+"Renamed"))
+			content, folder := desktopSection+"Renamed", "Renamed"
+			if mode == "cancelOrdinary" {
+				content, folder = "普通文件", "folder"
+			}
+			sample(t, filepath.Join(root, desktopFile), []byte(content))
 			auto(t, k, root, 2, 0)
 			enc := only(t, dir)
 			cipher := only(t, enc)
@@ -389,7 +473,8 @@ func TestDesktopCleanupFailure(t *testing.T) {
 			auto(t, k, second, 1, 0)
 			other := only(t, filepath.Dir(second))
 			plan := prepare(t, scan(t, enc, other), k, Decrypt, nil)
-			target := filepath.Join(dir, "Renamed", desktopFile)
+			target := filepath.Join(dir, folder, desktopFile)
+			canceling := strings.HasPrefix(mode, "cancel")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var log []Result
@@ -403,7 +488,7 @@ func TestDesktopCleanupFailure(t *testing.T) {
 					if err := os.Chmod(target, 0400); err != nil {
 						t.Fatal(err)
 					}
-				case "replaced":
+				case "replaced", "cancelReplaced":
 					if err := os.Rename(target, target+".saved"); err != nil {
 						t.Fatal(err)
 					}
@@ -421,22 +506,41 @@ func TestDesktopCleanupFailure(t *testing.T) {
 					if err = errors.Join(writeErr, f.Close(), os.Chtimes(target, st.ModTime(), st.ModTime())); err != nil {
 						t.Fatal(err)
 					}
-				case "cancel":
+				}
+				if canceling {
 					cancel()
 				}
 			}})
 			if mode == "readOnly" {
 				defer os.Chmod(target, 0600)
 			}
-			if mode == "cancel" {
-				if !errors.Is(err, context.Canceled) || s != (Summary{OK: 2, Skipped: 1}) {
+			if len(log) != 3 || !bytes.Equal(data, read(t, filepath.Join(filepath.Dir(target), filepath.Base(cipher)))) || strings.Contains(log[2].line(), desktopSuccess) {
+				t.Fatal(log)
+			}
+			file := log[1]
+			if strings.Contains(file.line(), "隐藏和系统属性") != (mode != "cancelOrdinary") {
+				t.Fatal(file.line())
+			}
+			if canceling {
+				if !errors.Is(err, context.Canceled) || !errors.Is(file.Err, context.Canceled) || !strings.Contains(file.Detail, "已取消") {
 					t.Fatal(s, err, log)
+				}
+				if mode == "cancelOrdinary" || mode == "cancel" && runtime.GOOS == "windows" {
+					if !canceledOnly(file.Err) || file.Status != Skipped || s != (Summary{OK: 2, Skipped: 1}) {
+						t.Fatal(s, file)
+					}
+				} else {
+					cause := errors.ErrUnsupported
+					if runtime.GOOS == "windows" {
+						cause = changed
+					}
+					if !errors.Is(file.Err, cause) || canceledOnly(file.Err) || file.Status != Failure ||
+						s != (Summary{OK: 2, Failed: 1}) || !strings.Contains(file.Detail, "无法确认隐藏和系统属性") {
+						t.Fatal(s, file)
+					}
 				}
 			} else if err != nil || s != (Summary{OK: 2, Failed: 1}) {
 				t.Fatal(s, err, log)
-			}
-			if len(log) != 3 || !bytes.Equal(data, read(t, filepath.Join(filepath.Dir(target), filepath.Base(cipher)))) || !strings.Contains(log[1].line(), "隐藏和系统属性") || strings.Contains(log[2].line(), desktopSuccess) {
-				t.Fatal(log)
 			}
 			if runtime.GOOS != "windows" && (mode == "readOnly" || mode == "replaced") {
 				// The non-Windows attribute fallback always returns ErrUnsupported.
@@ -454,7 +558,10 @@ func TestDesktopCleanupFailure(t *testing.T) {
 				}
 				return
 			}
-			if mode == "replaced" && got != "unrelated" || mode != "replaced" && got != desktopSection+"Renamed" {
+			if mode == "replaced" || mode == "cancelReplaced" {
+				content = "unrelated"
+			}
+			if got != content {
 				t.Fatal(got)
 			}
 		})

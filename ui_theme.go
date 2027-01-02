@@ -27,6 +27,8 @@ func colorRef(rgb uintptr) uintptr {
 
 func resultColor(s Status) uintptr {
 	switch s {
+	case pending, working:
+		return blue
 	case Success:
 		return green
 	case Failure:
@@ -55,7 +57,7 @@ const (
 	bold
 	heading
 	small
-	dropFont
+	actionFont
 	buttonFont
 	keyFont
 )

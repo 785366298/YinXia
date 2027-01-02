@@ -3,6 +3,8 @@
 package main
 
 import (
+	"context"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -12,6 +14,116 @@ import (
 func TestWindowsUIStructures(t *testing.T) {
 	if unsafe.Sizeof(paintStruct{}) != 72 || unsafe.Sizeof(drawItem{}) != 64 || unsafe.Offsetof(drawItem{}.Window) != 24 || unsafe.Sizeof(charFormat{}) != 92 {
 		t.Fatal("unexpected amd64 paint or Rich Edit ABI")
+	}
+	if unsafe.Sizeof(listItem{}) != 88 || unsafe.Offsetof(listItem{}.text) != 24 ||
+		unsafe.Sizeof(listColumn{}) != 56 || unsafe.Offsetof(listColumn{}.text) != 16 ||
+		unsafe.Sizeof(notifyHeader{}) != 24 || unsafe.Offsetof(customDraw{}.dc) != 32 ||
+		unsafe.Offsetof(listDraw{}.text) != 80 || unsafe.Offsetof(listDraw{}.sub) != 88 {
+		t.Fatal("unexpected amd64 ListView ABI")
+	}
+}
+
+// Keep the parent hidden. Use only synthetic paths and an in-memory key, and
+// drive the same controls, worker callbacks and queue as the interactive UI.
+func TestWindowsWorkspace(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	initLists()
+	h, _, err := createWindow.Call(0, uintptr(unsafe.Pointer(wide("STATIC"))), 0, windowStyle, 0, 0, 900, 640, 0, 0, 0, 0)
+	if h == 0 {
+		t.Fatal(err)
+	}
+	a := application{view: view{h: h}, key: newKey()}
+	defer a.key.wipe()
+	defer a.release()
+	defer destroy.Call(h)
+	a.queue.window, a.shutdown = context.WithCancel(t.Context())
+	a.queue.wake = func() error { return nil }
+	defer func() {
+		a.shutdown()
+		a.workers.Wait()
+	}()
+	a.workspace()
+	flush := func() {
+		a.workers.Wait()
+		a.queue.drain()
+	}
+	checked := func(h uintptr) bool { return send(h, 0xf0, 0, 0) == 1 }
+	enabled := func(h uintptr) bool {
+		on, _, _ := user.NewProc("IsWindowEnabled").Call(h)
+		return on != 0
+	}
+	locked, _, _ := user.NewProc("GetDlgItem").Call(h, idFileNames)
+	if !checked(locked) || enabled(locked) || !checked(a.folderCheck) || !enabled(a.folderCheck) ||
+		!checked(a.radioEncrypt) || checked(a.radioDecrypt) || !strings.Contains(get(a.keyLabel), a.key.fingerprint()) {
+		t.Fatal("incorrect initial controls")
+	}
+	for _, id := range []uintptr{idSettingsTab, idLogTab, idAboutTab, idFileTab} {
+		a.command(id)
+		for _, c := range a.widgets {
+			style, _, _ := user.NewProc("GetWindowLongPtrW").Call(c.h, ^uintptr(15))
+			if (style&0x10000000 != 0) != a.visible(c.part) {
+				t.Fatalf("tab %d unexpected control visibility %d", id, c.part)
+			}
+		}
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "目录")
+	plain := sample(t, filepath.Join(root, "报告.txt"), []byte("合成样本"))
+	other := sample(t, filepath.Join(dir, "其他"), []byte("保留"))
+	set(a.pathBox, "\""+other+"\"")
+	if !a.enterPath() || get(a.pathBox) != "" {
+		t.Fatal("path input")
+	}
+	a.addPaths([]string{root})
+	flush()
+	if send(a.table, lvm+4, 0, 0) != 2 || string(read(t, plain)) != "合成样本" {
+		t.Fatal("queue changed the file before Execute")
+	}
+	selection := listItem{state: 2, stateMask: 2}
+	sendMessage.Call(a.table, lvm+43, 0, uintptr(unsafe.Pointer(&selection))) // LVM_SETITEMSTATE
+	a.command(idRemoveRows)
+	flush()
+	if len(a.rows) != 1 || a.rows[0].path != root || string(read(t, other)) != "保留" {
+		t.Fatal(a.rows)
+	}
+	send(a.folderCheck, 0xf1, 0, 0)
+	a.command(idFolderNames)
+	flush()
+	a.command(idExecute)
+	if get(a.runButton) != "取消转换" || enabled(a.folderCheck) {
+		t.Fatal("not busy")
+	}
+	flush()
+	enc := only(t, root)
+	if a.rows[0].status != Success || get(a.runButton) != "执行" || enabled(locked) || !strings.Contains(get(a.log), plain) {
+		t.Fatal("missing encryption result", a.rows, get(a.log))
+	}
+	a.command(idSettingsTab)
+	set(a.input, enc+"\r\n"+enc)
+	a.command(idDecode)
+	if get(a.output) != "报告.txt\r\n报告.txt" {
+		t.Fatal(get(a.output))
+	}
+	a.command(idReset)
+	a.addPaths([]string{root})
+	flush()
+	if a.tab != fileTab || !checked(a.radioDecrypt) || checked(a.radioEncrypt) || len(a.rows) != 1 {
+		t.Fatal("direction or duplicate row", a.rows)
+	}
+	a.command(idExecute)
+	flush()
+	if only(t, root) != plain || string(read(t, plain)) != "合成样本" || !strings.Contains(get(a.log), enc) {
+		t.Fatal("missing decryption result")
+	}
+	a.command(idClearRows)
+	if len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 || get(a.log) == "" {
+		t.Fatal("clear rows")
+	}
+	a.command(idLogTab)
+	a.command(idClearLog)
+	if get(a.log) != "" || get(a.input) != "" || get(a.output) != "" {
+		t.Fatal("clear log or names")
 	}
 }
 
