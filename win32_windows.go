@@ -73,7 +73,6 @@ const (
 	emLimit     = 0xc5
 )
 
-type rect struct{ Left, Top, Right, Bottom int32 }
 type point struct{ X, Y int32 }
 type message struct {
 	Hwnd    uintptr

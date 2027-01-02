@@ -167,6 +167,32 @@ func TestV105Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with v1.0.6 before changing the converter. Its shortening dialog
+// allowed a normal file to acquire the recovery name Desktop.INI.
+func TestV106Compatibility(t *testing.T) {
+	const folder = "yx-FQ71jGTy574tHqIK0oq7jQWgebWVJRJRCwqXu5D_0VIxrA"
+	const file = "yx-YzYlSB3uATZB9KuDCe4l5wcZI57KdKKimcsYXQiTT-cliqHHAGUq.yinxia"
+	const data = "WUlOWElBDQoBUygazO6VfUmO55DEsaQ3egAAAAgAAAAAAAAAEj55eC1ZellsU0IzdUFUWkI5S3VEQ2U0bDV3Y1pJNTdLZEtLaW1jc1lYUWlUVC1jbGlxSEhBR1VxLnlpbnhpYVXAMjkm23zpNO2uosnGyv/l7QdAuG7z9kpWKFlxbywlQYkuueWoXXHskr1I+FBWlxFJRWQmTcPzIQh/WDNfXpIgYA=="
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "档案\r\nDesktop.INI" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "档案", "Desktop.INI") || string(read(t, path)) != "v106\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {

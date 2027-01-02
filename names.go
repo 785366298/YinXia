@@ -116,6 +116,9 @@ func validateShortName(name string, dir bool) error {
 	if err := validateName(name, dir); err != nil {
 		return err
 	}
+	if !dir && asciiEqualFold(name, desktopFile) {
+		return errors.New("desktop.ini 是 Windows 文件夹配置文件名，改短文件名时请换一个名称（不区分大小写）")
+	}
 	if reservedCipherName(name, dir) {
 		return errors.New("此名称会被识别为疑似密文，请换一个不以 yx- 开头的短名")
 	}

@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 )
 
 // Only names from this decryption plan qualify. Never probe for an existing
@@ -37,7 +35,7 @@ func (p *Plan) desktopRestores() desktopRestore {
 	restore.dirs = make(map[*Entry]*desktopName)
 	ini := make(map[*Entry]*desktopName)
 	for _, j := range p.jobs {
-		if eligible(j) && !j.Dir && j.parent != nil && j.parent.Action == Decrypt && strings.EqualFold(filepath.Base(j.target), desktopFile) {
+		if eligible(j) && !j.Dir && j.parent != nil && j.parent.Action == Decrypt && asciiEqualFold(filepath.Base(j.target), desktopFile) {
 			d := new(desktopName)
 			ini[j.Entry], restore.dirs[j.parent] = d, d
 		}
@@ -72,7 +70,7 @@ func (restore desktopRestore) planNames(p *Plan, blocked map[*Entry]bool) {
 	}
 	for _, j := range p.jobs {
 		d := restore.dirs[j.Entry]
-		if d == nil || j.problem != nil || blocked[j.Entry] {
+		if !d.isConfig() || j.problem != nil || blocked[j.Entry] {
 			continue
 		}
 		d.propose(filepath.Base(j.target), resolveDesktopResource)
@@ -103,28 +101,6 @@ func (d *desktopName) target(j *job) (string, error) {
 		return j.target, nil
 	}
 	return path, nil
-}
-
-func (f *pendingRestore) remember(ctx context.Context, out *os.File) error {
-	// Windows can finalize the last-write time when the stage handle closes.
-	info, err := out.Stat()
-	if err != nil {
-		return err
-	}
-	f.info = info
-	if f.desktop == nil {
-		return nil
-	}
-	name, err := readDesktopName(ctx, io.NewSectionReader(out, 0, info.Size()))
-	if errors.Is(err, errDesktopEncoding) || errors.Is(err, errDesktopLine) || errors.Is(err, errDesktopEmpty) {
-		f.desktop.reject(err.Error())
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取 desktop.ini 失败，已保留源密文：%w", err)
-	}
-	f.desktop.name = name
-	return nil
 }
 
 // Rebuild paths from the leaf spellings that actually moved, including a
@@ -173,15 +149,19 @@ func (f *pendingRestore) finish(ctx context.Context, k *Key, j *job, renamed map
 			r.Detail += err.Error() + "。"
 		}
 		r.Detail += "请核对源密文路径 " + src
-		if f.desktop != nil && r.Withdrawal != Withdrawn {
+		if f.desktop.isConfig() && r.Withdrawal != Withdrawn {
 			if hideErr := ensureDesktopHidden(r.Target, f.info); hideErr != nil {
-				r.Detail += "。desktop.ini 未确认删除，无法确认隐藏和系统属性：" + hideErr.Error()
+				fallback := fmt.Errorf("desktop.ini 未确认删除，无法确认隐藏和系统属性：%w", hideErr)
+				r.Err = errors.Join(r.Err, fallback)
+				r.Detail += "。" + fallback.Error()
 			} else {
 				r.Detail += "。desktop.ini 未删除，已设置隐藏和系统属性"
 			}
 		}
-	} else if f.desktop != nil {
+	} else if f.desktop.isConfig() {
 		r.Detail = "已删除整个 desktop.ini"
+	} else if f.desktop != nil {
+		r.Detail = f.desktop.warning
 	}
 	return r
 }
@@ -218,7 +198,7 @@ func (f *pendingRestore) commit(ctx context.Context, k *Key, j *job, dir, src st
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if f.desktop != nil {
+	if f.desktop.isConfig() {
 		if err := dispose(out); err != nil {
 			return fmt.Errorf("删除 desktop.ini 失败，保留源密文：%w", err)
 		}

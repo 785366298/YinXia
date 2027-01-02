@@ -63,6 +63,19 @@ func TestWindowsDesktopAttributes(t *testing.T) {
 	setTestAttributes(t, got, syscall.FILE_ATTRIBUTE_NORMAL)
 }
 
+func TestWindowsDesktopOrdinaryVisible(t *testing.T) {
+	dir := t.TempDir()
+	k := newKey()
+	root := filepath.Join(dir, "Disk")
+	path := sample(t, filepath.Join(root, "Desktop.INI"), []byte("ordinary file"))
+	auto(t, k, root, 2, 0)
+	auto(t, k, only(t, dir), 2, 0)
+	if testAttributes(t, path)&(syscall.FILE_ATTRIBUTE_HIDDEN|syscall.FILE_ATTRIBUTE_SYSTEM) != 0 ||
+		string(read(t, path)) != "ordinary file" {
+		t.Fatal("ordinary Desktop.INI was hidden or modified")
+	}
+}
+
 func TestWindowsDesktopFallback(t *testing.T) {
 	dir := t.TempDir()
 	name := filepath.Join(dir, desktopFile)

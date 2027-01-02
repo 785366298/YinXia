@@ -282,13 +282,19 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result, hold 
 	if err != nil {
 		return err
 	}
+	if hold != nil && hold.desktop != nil {
+		// Classify the verified bytes while we still hold the exclusive stage.
+		if err := hold.desktop.inspect(ctx, io.NewSectionReader(tmp.File, 0, staged.Size())); err != nil {
+			return err
+		}
+	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
 	if err = readyStage(tmp.File); err != nil {
 		return err
 	}
-	if hold != nil && hold.desktop != nil {
+	if hold != nil && hold.desktop.isConfig() {
 		// Avoid a visible INI even between publication and directory commit.
 		// On cleanup failure we retry and confirm the attributes by handle.
 		_ = hideDesktop(tmp.File)
@@ -310,7 +316,9 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result, hold 
 	}
 	defer result.Close()
 	if hold != nil {
-		return hold.remember(ctx, result)
+		// Windows can finalize the last-write time when the stage handle closes.
+		hold.info, err = result.Stat()
+		return err
 	}
 	return removeSource(in, j.Path)
 }

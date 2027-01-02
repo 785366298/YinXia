@@ -28,7 +28,10 @@ func (c canvas) fill(b uiBox, color uintptr) {
 }
 
 func (c canvas) panel(b uiBox, radius int, bg, edge uintptr, dashed bool) {
-	r := b.scaled(c.scale)
+	c.panelPixels(b.scaled(c.scale), radius, bg, edge, dashed)
+}
+
+func (c canvas) panelPixels(r uiBox, radius int, bg, edge uintptr, dashed bool) {
 	var pen uintptr
 	width := uintptr(max(1, c.px(1)))
 	if dashed {
@@ -200,8 +203,7 @@ func (v *view) drawButton(lp uintptr) uintptr {
 	setBkMode.Call(d.DC, 1)
 	fillRect.Call(d.DC, uintptr(unsafe.Pointer(&d.Bounds)), brush(w.bg))
 	c := canvas{v, d.DC}
-	b := v.boxes[w.part]
-	b.x, b.y = 0, 0
+	face, focusBox := d.Bounds.buttonBoxes(v.scale)
 	bg, edge, fg := uintptr(white), uintptr(outline), uintptr(ink)
 	primary := w.part == generate || w.part == files || w.part == decode || w.part == accept
 	if primary {
@@ -225,14 +227,14 @@ func (v *view) drawButton(lp uintptr) uintptr {
 			bg, edge = blueTint, blueLine
 		}
 	}
-	c.panel(b, 8, bg, edge, false)
-	if d.State&0x10 != 0 && d.State&4 == 0 {
+	c.panelPixels(face, 8, bg, edge, false)
+	if d.State&0x10 != 0 && d.State&4 == 0 && focusBox.w > 0 && focusBox.h > 0 {
 		// Keep keyboard focus visible on both light and dark button faces.
 		ring := uintptr(blue)
 		if primary {
 			ring = white
 		}
-		c.panel(b.inset(3, 3), 5, bg, ring, false)
+		c.panelPixels(focusBox, 5, bg, ring, false)
 	}
 	c.text(d.Bounds, get(w.h), w.font, fg)
 	return 1

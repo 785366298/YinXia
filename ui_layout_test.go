@@ -80,6 +80,43 @@ func TestUIWorkspaceResize(t *testing.T) {
 	}
 }
 
+func TestUIButtonPhysicalBounds(t *testing.T) {
+	checked, oldDifferences := 0, 0
+	for s := welcomeScreen; s <= noticeScreen; s++ {
+		layout := s.arrange(s.size())
+		for _, id := range []part{forget, generate, enterKey, files, folder, stop, decode, copyNames, clearNames, copyKey, accept, dismiss, cancelBatch} {
+			b, ok := layout[id]
+			if !ok {
+				continue
+			}
+			for _, dpi := range []int{77, 96, 106, 120, 132, 144, 168, 192, 216, 240, 288} {
+				placed := b.scaled(dpi)
+				// The old drawing path discarded the origin before rounding.
+				if pixels(b.w, dpi) != placed.w || pixels(b.h, dpi) != placed.h {
+					oldDifferences++
+				}
+				for _, origin := range []int32{0, 7} {
+					bounds := rect{origin, 2 * origin, origin + int32(placed.w), 2*origin + int32(placed.h)}
+					face, ring := bounds.buttonBoxes(dpi)
+					pad := pixels(3, dpi)
+					if face.x != int(bounds.Left) || face.y != int(bounds.Top) ||
+						face.right() != int(bounds.Right) || face.bottom() != int(bounds.Bottom) ||
+						ring.x-face.x != pad || ring.y-face.y != pad ||
+						face.right()-ring.right() != pad || face.bottom()-ring.bottom() != pad ||
+						ring.w <= 0 || ring.h <= 0 {
+						t.Fatalf("screen %d button %d DPI %d: bounds %+v, face %+v, focus %+v", s, id, dpi, bounds, face, ring)
+					}
+					checked++
+				}
+			}
+		}
+	}
+	if oldDifferences == 0 {
+		t.Fatal("missing fractional rounding cases")
+	}
+	t.Logf("%d physical bounds checked, %d placements exposed the previous rounding issue", checked, oldDifferences)
+}
+
 func TestUIResultLabels(t *testing.T) {
 	path := "【失败】" + strings.Repeat("合成", 100) + ".txt"
 	for _, tc := range []struct {

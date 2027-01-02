@@ -16,6 +16,16 @@ func (b uiBox) scaled(dpi int) uiBox {
 	return uiBox{x, y, pixels(b.right(), dpi) - x, pixels(b.bottom(), dpi) - y}
 }
 
+// Win32 RECT, in device pixels. DRAWITEMSTRUCT already contains the actual
+// control edges. Only the focus inset needs to be scaled.
+type rect struct{ Left, Top, Right, Bottom int32 }
+
+func (bounds rect) buttonBoxes(scale int) (face, focus uiBox) {
+	face = uiBox{int(bounds.Left), int(bounds.Top), int(bounds.Right - bounds.Left), int(bounds.Bottom - bounds.Top)}
+	inset := max(1, pixels(3, scale))
+	return face, face.inset(inset, inset)
+}
+
 type screen int
 
 const (

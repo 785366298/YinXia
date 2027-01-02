@@ -131,7 +131,11 @@ func (d *modalView) selectEntry(i int) {
 	d.index = i
 	e := d.entries[i]
 	set(d.current, e.Path)
-	set(d.shortLabel, fmt.Sprintf("第 %d 项　新名称最多 %d 字节，含扩展名", i+1, limit(e.Dir)))
+	hint := fmt.Sprintf("第 %d 项　新名称最多 %d 字节，含扩展名", i+1, limit(e.Dir))
+	if !e.Dir {
+		hint += "　请避开系统配置名 desktop.ini"
+	}
+	set(d.shortLabel, hint)
 	set(d.input, d.edits[e.Path])
 	send(d.list, 0x186, uintptr(i), 0)
 }
