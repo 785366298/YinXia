@@ -1,15 +1,72 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
+
+func TestBatchHeading(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	plain := sample(t, filepath.Join(dir, "sample.txt"), bytes.Repeat([]byte("x"), 64))
+	b := scan(t, plain)
+	d, mixed := b.choice()
+	if mixed || b.heading(d) != "本次加密　明文 1 个　密文 0 个　文件夹 0 个" {
+		t.Fatal(b.heading(d))
+	}
+	run(t, prepare(t, b, k, d, nil), k, Options{}, Summary{OK: 1})
+	encrypted := only(t, dir)
+	b = scan(t, encrypted)
+	d, mixed = b.choice()
+	if mixed || b.heading(d) != "本次解密　明文 0 个　密文 1 个　文件夹 0 个" {
+		t.Fatal(b.heading(d))
+	}
+	raw := read(t, encrypted)
+	for _, n := range []int{6, 7, 8, 30, 135} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			dir := t.TempDir()
+			path := sample(t, filepath.Join(dir, "download.bin"), raw[:n])
+			b := scan(t, path)
+			d, mixed := b.choice()
+			if mixed || b.Plain != 0 || b.Cipher != 0 || b.heading(d) != "没有可转换的项目，请核对下方清单" {
+				t.Errorf("unexpected heading %q, mixed %v", b.heading(d), mixed)
+			}
+			want := Summary{Failed: 1}
+			if n < 8 {
+				want = Summary{Skipped: 1}
+			}
+			r := run(t, prepare(t, b, k, d, nil), k, Options{}, want)[0]
+			if r.Published || !strings.Contains(r.Detail, "截断") || only(t, dir) != path || !bytes.Equal(read(t, path), raw[:n]) {
+				t.Fatal(r)
+			}
+		})
+	}
+}
+
+func TestBatchHeadingDirectoriesAndMixed(t *testing.T) {
+	for _, tc := range []struct {
+		batch  Batch
+		action Direction
+		want   string
+	}{
+		{Batch{PlainDirs: 1}, Encrypt, "本次加密　明文 0 个　密文 0 个　文件夹 1 个"},
+		{Batch{CipherDirs: 1}, Decrypt, "本次解密　明文 0 个　密文 0 个　文件夹 1 个"},
+		{Batch{Plain: 1, Cipher: 1}, Encrypt, "本次加密　明文 1 个　密文 1 个　文件夹 0 个"},
+		{Batch{Plain: 1, Cipher: 1}, Decrypt, "本次解密　明文 1 个　密文 1 个　文件夹 0 个"},
+	} {
+		if got := tc.batch.heading(tc.action); got != tc.want {
+			t.Errorf("heading %q, want %q", got, tc.want)
+		}
+	}
+}
 
 func TestPublishedFailureReport(t *testing.T) {
 	for _, tc := range []struct {

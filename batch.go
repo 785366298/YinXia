@@ -42,6 +42,8 @@ func (b *Batch) choice() (Direction, bool) {
 	if p == 0 && c > 0 {
 		return Decrypt, false
 	}
+	// When both counts are zero, prepare still needs a valid direction
+	// to build the list of failures and skips. The heading omits it.
 	return Encrypt, p > 0 && c > 0
 }
 

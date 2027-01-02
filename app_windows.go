@@ -12,7 +12,6 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 type application struct {
@@ -64,50 +63,64 @@ func (a *application) open() {
 
 const riskText = "密钥丢失，文件无法找回。记住密钥期间，能使用这台电脑的人可直接解密。"
 
+func (a *application) masthead() {
+	a.label(brand, "隐匣  YinXia", heading, ink, white)
+	a.label(release, "v"+version, small, muted, white)
+	a.label(risk, riskText, small, amber, cream)
+}
+
 func (a *application) welcome() {
-	a.reset(624, 316)
-	a.label("隐匣   YinXia", 32, 24, 390, 48, heading, ink)
-	a.label("v"+version+"   ·   仅在本机处理", 396, 28, 210, 40, small, teal)
-	a.label("先设置密钥", 32, 88, 552, 28, bold, ink)
-	a.label("首次使用可生成新密钥。在另一台电脑上使用，请输入之前保存的那一串。", 32, 120, 575, 30, regular, muted)
-	a.button("生成新密钥", idGenerate, 32, 170, 270, 50)
-	a.button("输入已有密钥", idInput, 322, 170, 270, 50)
-	a.label(riskText, 32, 246, 580, 38, small, amber)
-	a.layout(0, true)
+	a.reset(welcomeScreen)
+	a.masthead()
+	a.label(keyState, "仅在本机处理", small, green, white)
+	a.label(formTitle, "先设置密钥", heading, ink, white)
+	a.label(instructions, "首次使用可生成新密钥。在另一台电脑上使用，请输入之前保存的那一串。", regular, muted, white)
+	a.button(generate, "生成新密钥", idGenerate, white)
+	a.button(enterKey, "输入已有密钥", idInput, white)
+	a.place(0, 0, nil)
 }
+
 func (a *application) workspace() {
-	a.reset(792, 646)
-	a.actions = nil
-	a.label("隐匣   YinXia", 24, 12, 199, 44, heading, ink)
-	a.label("v"+version, 220, 18, 78, 36, small, muted)
-	if a.key != nil {
-		a.label("已记住密钥    ·    "+a.key.fingerprint(), 326, 15, 302, 40, bold, teal)
-		a.actions = append(a.actions, a.button("清除密钥", idForget, 642, 16, 126, 38))
-	} else {
-		a.label("未设置密钥", 328, 15, 128, 40, bold, muted)
-		a.actions = append(a.actions, a.button("生成新密钥", idGenerate, 476, 16, 138, 38), a.button("输入已有密钥", idInput, 624, 16, 144, 38))
+	keepSize := a.screen.workspace()
+	page := mainScreen
+	if a.key == nil {
+		page = noKeyScreen
 	}
-	a.label(riskText, 24, 58, 744, 28, small, amber)
-	a.banner("   拖入文件或文件夹，自动加密或解密", 24, 100, 384, 46, bold)
-	a.banner("   逐项核验后永久删除源文件，不进回收站。", 24, 146, 384, 39, regular)
-	a.actions = append(a.actions, a.button("选择文件", idFiles, 422, 117, 104, 48), a.button("选择文件夹", idFolder, 534, 117, 116, 48))
-	a.stop = a.button("取消转换", idCancel, 658, 117, 110, 48)
+	a.reset(page)
+	a.actions = nil
+	a.masthead()
+	if a.key != nil {
+		a.label(keyState, "已记住密钥  ·  指纹 "+a.key.fingerprint(), small, green, mint)
+		a.actions = append(a.actions, a.button(forget, "清除密钥", idForget, white))
+	} else {
+		a.label(keyState, "未设置密钥", regular, muted, white)
+		a.actions = append(a.actions, a.button(generate, "生成新密钥", idGenerate, white), a.button(enterKey, "输入已有密钥", idInput, white))
+	}
+	a.label(dropTitle, "把文件或文件夹拖到这里", dropFont, ink, blueTint)
+	a.label(dropNote, "自动加密或解密。逐项核验后永久删除源文件，不进回收站。", regular, muted, blueTint)
+	a.actions = append(a.actions, a.button(files, "选择文件", idFiles, blueTint), a.button(folder, "选择文件夹", idFolder, blueTint))
+	a.stop = a.button(stop, "取消转换", idCancel, blueTint)
 	enableWindow.Call(a.stop, 0)
-	a.label(fmt.Sprintf("原名按 UTF-8 计算，文件最多 %d 字节（含扩展名），文件夹最多 %d 字节。单文件上限 10 GiB。", maxFileName, maxDirName), 24, 192, 744, 30, small, muted)
-	a.label("解密文件名", 24, 237, 116, 33, bold, ink)
-	a.label("粘贴网盘名称或路径，每行一个", 144, 237, 300, 33, small, muted)
-	a.actions = append(a.actions, a.button("解密名称", idDecode, 462, 233, 110, 38))
-	a.button("复制结果", idCopy, 580, 233, 104, 38)
-	a.button("清除", idReset, 692, 233, 76, 38)
-	a.label("加密名", 24, 277, 350, 25, small, teal)
-	a.label("原名", 404, 277, 364, 25, small, teal)
-	a.input = a.edit("", multiline, 24, 306, 364, 102)
-	a.output = a.edit("", multiline|readOnly, 404, 306, 364, 102)
-	a.label("转换清单", 24, 423, 112, 36, bold, ink)
-	a.status = a.label("等待拖入或选择文件", 144, 423, 624, 36, small, teal)
-	a.log = a.edit("", multiline|readOnly, 24, 464, 744, 158)
-	a.layout(0, true)
+	a.label(limits, fmt.Sprintf("原名按 UTF-8 计算，文件最多 %d 字节（含扩展名），文件夹最多 %d 字节。单文件上限 10 GiB。", maxFileName, maxDirName), small, muted, surface)
+	a.label(namesTitle, "解密文件名", bold, ink, white)
+	a.label(namesHint, "粘贴网盘名称或路径，每行一个", small, muted, white)
+	a.actions = append(a.actions, a.button(decode, "解密名称", idDecode, white))
+	a.button(copyNames, "复制结果", idCopy, white)
+	a.button(clearNames, "清除", idReset, white)
+	a.label(inputTitle, "加密名", small, muted, white)
+	a.label(outputTitle, "原名", small, green, white)
+	a.input = a.edit(nameInput, "", multiline)
+	a.output = a.edit(nameOutput, "", multiline|readOnly)
+	a.label(logTitle, "转换清单", bold, ink, white)
+	a.status = a.label(progress, "等待拖入或选择文件", small, blue, white)
+	a.log = a.resultLog()
+	if keepSize {
+		a.reflow()
+	} else {
+		a.place(0, 0, nil)
+	}
 }
+
 func (a *application) setup(generate bool) bool {
 	if a.key != nil {
 		return true
@@ -182,11 +195,6 @@ func (a *application) command(id uintptr) {
 		focus.Call(a.input)
 	}
 }
-func (a *application) appendLine(s string) {
-	send(a.log, 0xb1, ^uintptr(0), ^uintptr(0))
-	sendMessage.Call(a.log, 0xc2, 0, uintptr(unsafe.Pointer(wide(s+"\r\n"))))
-	send(a.log, 0xb7, 0, 0)
-}
 func (a *application) busy(on bool) {
 	for _, button := range a.actions {
 		enableWindow.Call(button, flag(!on))
@@ -230,7 +238,7 @@ func (a *application) start(paths []string) {
 				msg = "已完成　" + msg
 			}
 			set(a.status, msg)
-			a.appendLine(msg)
+			a.appendLine(msg, "")
 			cancel()
 			a.cancel = nil
 			a.busy(false)
@@ -307,10 +315,6 @@ func processBatch(ctx context.Context, q *uiQueue, h uintptr, k *Key, protect Pr
 			return "", context.Canceled
 		}
 	}
-	verb := "加密"
-	if action == Decrypt {
-		verb = "解密"
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var uiErr error
@@ -320,16 +324,14 @@ func processBatch(ctx context.Context, q *uiQueue, h uintptr, k *Key, protect Pr
 			cancel()
 		}
 	}
-	notify(func() {
-		app.appendLine(fmt.Sprintf("本次%s　明文 %d 个　密文 %d 个　文件夹 %d 个", verb, b.Plain, b.Cipher, b.PlainDirs+b.CipherDirs))
-	})
+	notify(func() { app.appendLine(b.heading(action), "") })
 	var last time.Time
 	s, err := p.run(ctx, k, Options{SkipConflicts: true, Progress: func(done, total int64) {
 		if time.Since(last) < 180*time.Millisecond {
 			return
 		}
 		last = time.Now()
-		msg := fmt.Sprintf("正在%s当前文件　%d%%", verb, done*100/max(1, total))
+		msg := fmt.Sprintf("正在%s当前文件　%d%%", action.verb(), done*100/max(1, total))
 		if done == total {
 			msg = "正在核对落盘结果…"
 		}
@@ -339,8 +341,8 @@ func processBatch(ctx context.Context, q *uiQueue, h uintptr, k *Key, protect Pr
 			}
 		})
 	}, Report: func(r Result) {
-		msg := r.line()
-		notify(func() { app.appendLine(msg) })
+		msg, status := r.line(), r.Status
+		notify(func() { app.appendLine(msg, status) })
 	}})
 	if uiErr != nil {
 		return s.String(), uiErr

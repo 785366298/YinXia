@@ -593,6 +593,51 @@ func TestDirectoryConflictKeepsContents(t *testing.T) {
 		t.Fatal("directory skip")
 	}
 }
+
+func TestSkippedDirectoryReadError(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	folder, err := k.encodeName("tree", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc := filepath.Join(dir, folder)
+	child := sample(t, filepath.Join(enc, "download.bin"), []byte(magic))
+	existing := sample(t, filepath.Join(dir, "tree", "other"), []byte("existing"))
+	for _, kind := range []string{"truncated", "storage"} {
+		t.Run(kind, func(t *testing.T) {
+			b := scan(t, enc)
+			e := b.entries[0]
+			if e.Path != child || !errors.Is(e.problem, io.ErrUnexpectedEOF) {
+				t.Fatal(e)
+			}
+			cause := io.ErrUnexpectedEOF
+			var fault *os.PathError
+			if kind == "storage" {
+				// Substitute a read failure at the same offset before preflight.
+				cause = errors.New("synthetic disk error")
+				fault = &os.PathError{Op: "read", Path: child, Err: cause}
+				_, e.problem = readHeader(failingReadSeeker{bytes.NewReader([]byte(magic)), fault})
+			}
+			p := prepare(t, b, k, Decrypt, nil)
+			log := run(t, p, k, Options{SkipConflicts: true}, Summary{Skipped: 2})
+			r := log[0]
+			if r.Path != child || r.Status != Skipped || r.Published || !strings.Contains(r.line(), "所在文件夹重名") ||
+				!strings.Contains(r.line(), e.problem.Error()) || !errors.Is(r.Err, cause) {
+				t.Fatalf("child line %q, error %v", r.line(), r.Err)
+			}
+			var pathErr *os.PathError
+			if fault != nil && (!errors.As(r.Err, &pathErr) || pathErr != fault) {
+				t.Fatal("lost original path error", r.Err)
+			}
+			if log[1].Path != enc || log[1].Err != nil || only(t, enc) != child || string(read(t, child)) != magic ||
+				only(t, filepath.Dir(existing)) != existing || string(read(t, existing)) != "existing" {
+				t.Fatal(log)
+			}
+		})
+	}
+}
+
 func TestRepairPartialTree(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "tree")

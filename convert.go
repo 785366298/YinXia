@@ -50,6 +50,21 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 	}
 	blocked := map[*Entry]bool{}
 	renamed := map[*Entry]string{}
+	restore := p.desktopRestores()
+	report := func(r Result) {
+		switch r.Status {
+		case Failure:
+			totals.Failed++
+		case Skipped:
+			totals.Skipped++
+		default:
+			totals.OK++
+			r.Status = Success
+		}
+		if opt.Report != nil {
+			opt.Report(r)
+		}
+	}
 	process := func(j *job) {
 		r := Result{Path: j.Path, Plaintext: !j.Dir && j.Action == Decrypt, Verification: Unverified, Withdrawal: NoWithdrawal}
 		var err error
@@ -59,6 +74,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		case j.parentConflict:
 			r.Status, r.Detail = Skipped, "所在文件夹重名，保留全部内容"
 			if j.problem != nil {
+				r.Err = j.problem
 				r.Detail += "。" + j.problem.Error()
 			} else if j.hasConflict() {
 				r.Detail += "。" + j.conflictDetail()
@@ -74,13 +90,32 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		case j.Action != p.action:
 			r.Status, r.Detail = Skipped, "与本次转换方向不同"
 		case j.Dir:
-			err = j.moveDirectory(ctx, renamed)
+			d := restore.dirs[j.Entry]
+			var target string
+			target, err = d.target(j)
 			if err == nil {
-				r.Published, r.Target = true, j.target
+				err = j.moveDirectory(ctx, target, renamed, restore.files)
+				if d != nil && d.name != "" && errors.Is(err, os.ErrExist) {
+					// The display name was taken after the final lookup.
+					d.reject("同名冲突，未覆盖")
+					target = j.target
+					err = j.moveDirectory(ctx, target, renamed, restore.files)
+				}
+			}
+			if err == nil {
+				r.Published, r.Target = true, target
 				r.RestoredDir = j.Action == Decrypt
+			} else if d != nil {
+				err = fmt.Errorf("文件夹改名失败，保留源密文和已恢复内容：%w", err)
 			}
 		default:
-			err = j.convert(ctx, k, opt, &r)
+			hold := restore.files[j.Entry]
+			err = j.convert(ctx, k, opt, &r, hold)
+			if err == nil && hold != nil {
+				renamed[j.Entry] = r.Target
+				hold.result = r
+				return
+			}
 		}
 		if canceledOnly(err) {
 			r.Status, r.Detail = Skipped, "已取消，源文件保留"
@@ -90,24 +125,39 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		if r.Status == Failure || j.problem != nil || j.hasConflict() || blocked[j.Entry] {
 			blocked[j.parent] = true
 		}
-		switch r.Status {
-		case Failure:
-			totals.Failed++
-		case Skipped:
-			totals.Skipped++
-		default:
-			totals.OK++
-			r.Status = Success
-			renamed[j.Entry] = j.target
+		if r.Published && err == nil {
+			renamed[j.Entry] = r.Target
+			if j.Dir && restore.dirs[j.Entry] != nil {
+				return // Report the actual cleanup outcome with this directory.
+			}
 		}
-		if opt.Report != nil {
-			opt.Report(r)
+		report(r)
+	}
+	for _, j := range p.jobs {
+		if !j.Dir {
+			process(j)
 		}
 	}
-	for _, dir := range []bool{false, true} {
+	if ctx.Err() == nil {
+		restore.planNames(p, blocked)
+	}
+	for _, j := range p.jobs {
+		if j.Dir {
+			process(j)
+		}
+	}
+	if len(restore.files) != 0 {
 		for _, j := range p.jobs {
-			if j.Dir == dir {
-				process(j)
+			hold := restore.files[j.Entry]
+			if hold == nil || !hold.result.Published {
+				continue
+			}
+			r := hold.finish(ctx, k, j, renamed)
+			report(r)
+			if d := hold.desktop; d != nil && renamed[j.parent] != "" {
+				report(Result{Path: j.parent.Path, Target: filepath.Dir(r.Target),
+					Published: true, RestoredDir: true, Detail: d.detail(r.Withdrawal == Withdrawn),
+					Verification: Unverified, Withdrawal: NoWithdrawal})
 			}
 		}
 	}
@@ -119,7 +169,7 @@ func unchanged(path string, st os.FileInfo) bool {
 	return err == nil && !reparse(now) && os.SameFile(st, now) && (st.IsDir() || now.Size() == st.Size() && now.ModTime().Equal(st.ModTime()))
 }
 
-func (j *job) moveDirectory(ctx context.Context, renamed map[*Entry]string) error {
+func (j *job) moveDirectory(ctx context.Context, target string, renamed map[*Entry]string, pending map[*Entry]*pendingRestore) error {
 	if err := checkPath(j.Path); err != nil {
 		return err
 	}
@@ -130,16 +180,27 @@ func (j *job) moveDirectory(ctx context.Context, renamed map[*Entry]string) erro
 	if err != nil {
 		return err
 	}
-	if len(list) != len(j.children) {
-		return changed
-	}
 	expected := map[string]bool{}
+	count := len(j.children)
 	for _, child := range j.children {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		path := child.Path
 		if renamed[child] != "" {
+			if hold := pending[child]; hold != nil {
+				if !unchanged(path, child.info) || !unchanged(renamed[child], hold.info) {
+					return changed
+				}
+				expected[filepath.Base(path)] = true // ciphertext awaiting final verification
+				count++
+			}
 			path = renamed[child]
 		}
 		expected[filepath.Base(path)] = true
+	}
+	if len(list) != count || len(expected) != count {
+		return changed
 	}
 	for _, item := range list {
 		if err := ctx.Err(); err != nil {
@@ -156,29 +217,38 @@ func (j *job) moveDirectory(ctx context.Context, renamed map[*Entry]string) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return moveNew(j.Path, j.target, true)
+	return moveNew(j.Path, target, true)
 }
 
-func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result) (ret error) {
-	if err := checkPath(j.Path); err != nil {
+func openCheckedSource(path string, info os.FileInfo) (*os.File, error) {
+	if err := checkPath(path); err != nil {
+		return nil, err
+	}
+	if !unchanged(path, info) {
+		return nil, changed
+	}
+	in, err := openSource(path)
+	if err != nil {
+		return nil, fmt.Errorf("无法安全打开源文件（可能只读或占用），已保留：%w", err)
+	}
+	st, err := in.Stat()
+	if err != nil || !os.SameFile(st, info) || reparse(st) || st.Size() != info.Size() || !st.ModTime().Equal(info.ModTime()) {
+		in.Close()
+		return nil, changed
+	}
+	return in, nil
+}
+
+func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result, hold *pendingRestore) (ret error) {
+	in, err := openCheckedSource(j.Path, j.info)
+	if err != nil {
 		return err
 	}
-	if !unchanged(j.Path, j.info) {
-		return changed
-	}
-	in, err := openSource(j.Path)
-	if err != nil {
-		return fmt.Errorf("无法安全打开源文件（可能只读或占用），已保留：%w", err)
-	}
 	defer in.Close()
-	st, err := in.Stat()
-	if err != nil || !os.SameFile(st, j.info) || reparse(st) || st.Size() != j.info.Size() || !st.ModTime().Equal(j.info.ModTime()) {
-		return changed
-	}
 	enc := j.Action == Encrypt
 	var h header
 	if enc {
-		h, err = makeHeader(st.Size(), opt.Chunk, filepath.Base(j.target))
+		h, err = makeHeader(j.info.Size(), opt.Chunk, filepath.Base(j.target))
 		if err != nil {
 			return err
 		}
@@ -218,6 +288,11 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result) (ret 
 	if err = readyStage(tmp.File); err != nil {
 		return err
 	}
+	if hold != nil && hold.desktop != nil {
+		// Avoid a visible INI even between publication and directory commit.
+		// On cleanup failure we retry and confirm the attributes by handle.
+		_ = hideDesktop(tmp.File)
+	}
 	if err = tmp.Close(); err != nil {
 		return err
 	}
@@ -234,14 +309,21 @@ func (j *job) convert(ctx context.Context, k *Key, opt Options, r *Result) (ret 
 		return err
 	}
 	defer result.Close()
+	if hold != nil {
+		return hold.remember(ctx, result)
+	}
+	return removeSource(in, j.Path)
+}
+
+func removeSource(in *os.File, path string) error {
 	// This is the per-file commit point. Do not interrupt removal mid-operation.
-	if err = dispose(in); err != nil {
+	if err := dispose(in); err != nil {
 		return fmt.Errorf("未能删除源文件（可能只读），请核对后手动删除：%w", err)
 	}
-	if err = in.Close(); err != nil {
+	if err := in.Close(); err != nil {
 		return fmt.Errorf("结果已生成，关闭源文件失败，请核实：%w", err)
 	}
-	if _, err = os.Lstat(j.Path); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		return errors.New("结果已生成，未确认源文件已删除，请核实是否只读或占用")
 	}
 	return nil

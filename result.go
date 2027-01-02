@@ -8,6 +8,21 @@ import (
 	"strings"
 )
 
+func (d Direction) verb() string {
+	if d == Decrypt {
+		return "解密"
+	}
+	return "加密"
+}
+
+func (b *Batch) heading(action Direction) string {
+	dirs := b.PlainDirs + b.CipherDirs
+	if b.Plain == 0 && b.Cipher == 0 && dirs == 0 {
+		return "没有可转换的项目，请核对下方清单"
+	}
+	return fmt.Sprintf("本次%s　明文 %d 个　密文 %d 个　文件夹 %d 个", action.verb(), b.Plain, b.Cipher, dirs)
+}
+
 type Status string
 
 const (
@@ -35,7 +50,7 @@ const (
 type Result struct {
 	Status               Status
 	Path, Target, Detail string
-	Err                  error // original failure chain for Report callers
+	Err                  error // also preserves prior errors when a directory conflict skips this item
 	Published, Plaintext bool
 	RestoredDir          bool
 	Verification         Verification
@@ -67,6 +82,9 @@ func (r Result) line() string {
 				line += "再次选择时可能出现混拖提示或「名称无效、被改动或密钥不匹配」错误，不代表恢复失败。"
 			}
 		}
+		if r.Detail != "" {
+			line += "　" + strings.ReplaceAll(r.Detail, "\n", "。")
+		}
 		return line
 	}
 	line += "　" + strings.ReplaceAll(r.Detail, "\n", "。")
@@ -77,7 +95,7 @@ func (r Result) line() string {
 	switch {
 	case r.Withdrawal == Withdrawn:
 		state = "已撤回"
-	case r.Verification == Verified:
+	case r.Verification == Verified && r.Withdrawal == NoWithdrawal:
 		state = "已保留"
 	}
 	kind := "结果"

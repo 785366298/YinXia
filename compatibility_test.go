@@ -142,6 +142,31 @@ func TestV104Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.5 converter, key 00..1f, chunks 8/8/2.
+func TestV105Compatibility(t *testing.T) {
+	const folder = "yx-UFgHy-09feFpRGXXZPlSm0okWA4MN3obh9CO-jiJ_8q7cQ"
+	const file = "yx-LlhmL4_rGqRLAS7s_rhvZn2L0PbhCYQBxCqMIJyWbSXU3w6RYnQ.yinxia"
+	const data = "WUlOWElBDQoBYjtsRUjIaMqLeHTjybOcggAAAAgAAAAAAAAAEj15eC1MbGhtTDRfckdxUkxBUzdzX3JodlpuMkwwUGJoQ1lRQnhDcU1JSnlXYlNYVTN3NlJZblEueWlueGlhg8cILkKrP881POQtbMSqYb7FvcLvQaTCkahRnVpuoK34ZHND3Q/6yKdWJud1CREwrYgyYhs2ktG1KJEtlVAcj+Jw"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "记录\r\n笔记.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "记录", "笔记.txt") || string(read(t, path)) != "v105\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {
@@ -286,6 +311,44 @@ func TestLegacyShortFileRescan(t *testing.T) {
 			auto(t, k, only(t, root), 1, 0)
 			if only(t, root) != ordinary || !bytes.Equal(read(t, ordinary), data) {
 				t.Fatal(ordinary)
+			}
+		})
+	}
+}
+
+func TestCipherLikeFileNameBoundary(t *testing.T) {
+	k := newKey()
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"yx-note.YiNxIa", 14},
+		{"yx-" + strings.Repeat("中", 10) + "a.YiNxIa", 41},
+		{"yx-" + strings.Repeat("中", 10) + "ab.YiNxIa", 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := sample(t, filepath.Join(dir, tc.name), []byte("restored"))
+			b := scan(t, path)
+			if len(tc.name) != tc.size || b.Cipher != 0 {
+				t.Fatal(tc.name, b)
+			}
+			d, _ := b.choice()
+			p := prepare(t, b, k, d, nil)
+			if tc.size < 42 {
+				if b.Plain != 1 || d != Encrypt {
+					t.Fatal(b)
+				}
+				run(t, p, k, Options{}, Summary{OK: 1})
+				auto(t, k, only(t, dir), 1, 0)
+			} else {
+				r := run(t, p, k, Options{}, Summary{Skipped: 1})[0]
+				if b.Plain != 0 || r.Published || !strings.Contains(r.Detail, "未识别到密文头") {
+					t.Fatal(b, r)
+				}
+			}
+			if only(t, dir) != path || string(read(t, path)) != "restored" {
+				t.Fatal("name or contents changed")
 			}
 		})
 	}

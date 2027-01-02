@@ -21,20 +21,20 @@ type modalView struct {
 
 var dialog *modalView
 
-func newDialog(title string, w, h int) *modalView {
+func newDialog(title string, page screen) *modalView {
 	d := &modalView{}
 	d.h = newWindow(title, app.h)
-	d.width, d.height = w, h
+	d.screen = page
 	dialog = d
 	return d
 }
 func (d *modalView) buttons(ok, cancel string) {
-	d.button(ok, idConfirm, d.width-302, d.height-62, 156, 38)
-	d.button(cancel, idDismiss, d.width-136, d.height-62, 112, 38)
+	d.button(accept, ok, idConfirm, surface)
+	d.button(dismiss, cancel, idDismiss, surface)
 }
 func (d *modalView) show(first uintptr) bool {
 	enableWindow.Call(app.h, 0)
-	d.layout(app.h, true)
+	d.place(app.h, 0, nil)
 	showWindow.Call(d.h, 5)
 	focus.Call(first)
 	runLoop(d.h, true)
@@ -87,22 +87,22 @@ func askKey(generate bool) *Key {
 			return nil
 		}
 		key = newKey()
-		d := newDialog("保存新密钥", 620, 310)
-		d.label("请单独保存整串密钥", 24, 18, 570, 40, heading, ink)
-		d.label("密钥丢失后文件无法找回。请与加密文件分开保管，勿发给他人。", 24, 65, 572, 28, regular, amber)
-		d.input = d.edit(key.StringCode(), multiline|readOnly, 24, 100, 572, 70)
-		d.label("复制后请留意剪贴板历史和云同步。", 24, 178, 405, 34, small, muted)
-		d.button("复制密钥", idCopyKey, 472, 178, 124, 34)
+		d := newDialog("保存新密钥", saveScreen)
+		d.label(formTitle, "请单独保存整串密钥", heading, ink, white)
+		d.label(instructions, "密钥丢失后文件无法找回。请与加密文件分开保管，勿发给他人。", regular, amber, cream)
+		d.input = d.edit(keyText, key.StringCode(), multiline|readOnly)
+		d.label(keyHint, "复制后请留意剪贴板历史和云同步。", small, muted, white)
+		d.button(copyKey, "复制密钥", idCopyKey, white)
 		d.buttons("已保存，记住密钥", "取消")
 		if !d.show(d.input) {
 			key.wipe()
 			return nil
 		}
 	} else {
-		d := newDialog("输入已有密钥", 620, 258)
-		d.label("输入已有密钥", 24, 16, 570, 40, heading, ink)
-		d.label("请粘贴备份中的整串密钥。校验通过后，本机当前用户会一直记住。", 24, 60, 572, 30, regular, muted)
-		d.input = d.edit("", multiline, 24, 98, 572, 74)
+		d := newDialog("输入已有密钥", inputScreen)
+		d.label(formTitle, "输入已有密钥", heading, ink, white)
+		d.label(instructions, "请粘贴备份中的整串密钥。校验通过后，本机当前用户会一直记住。", regular, muted, white)
+		d.input = d.edit(keyText, "", multiline)
 		d.buttons("校验并记住", "取消")
 		d.confirm = func() bool {
 			var err error
@@ -136,20 +136,20 @@ func (d *modalView) selectEntry(i int) {
 	send(d.list, 0x186, uintptr(i), 0)
 }
 func shorten(entries []*Entry, edits map[string]string) bool {
-	d := newDialog("改短原名", 720, 478)
+	d := newDialog("改短原名", shortenScreen)
 	d.edits, d.entries, d.index = edits, entries, -1
-	d.label(fmt.Sprintf("有 %d 项原名太长", len(entries)), 24, 14, 670, 38, heading, ink)
-	d.label("逐项选中后输入短名。解密将恢复短名，取消整批不会改动任何文件。", 24, 57, 670, 28, regular, muted)
-	d.list = d.add("LISTBOX", "", idShorts, tabStop|0x300000|1|0x100, 0x200, 24, 94, 672, 136, regular, ink, white)
+	d.label(formTitle, fmt.Sprintf("有 %d 项原名太长", len(entries)), heading, ink, white)
+	d.label(instructions, "逐项选中后输入短名。解密将恢复短名，取消整批不会改动任何文件。", regular, muted, white)
+	d.list = d.add(items, "LISTBOX", "", idShorts, tabStop|0x300000|1|0x100, regular, ink, white)
 	for i, e := range entries {
 		name := filepath.Base(e.Path)
 		item := fmt.Sprintf("%d　%d / %d 字节　%s", i+1, len(name), limit(e.Dir), name)
 		sendMessage.Call(d.list, 0x180, 0, uintptr(unsafe.Pointer(wide(item))))
 	}
-	send(d.list, 0x194, 4096, 0)
-	d.current = d.edit("", multiline|readOnly, 24, 242, 672, 61)
-	d.shortLabel = d.view.label("", 24, 313, 670, 26, bold, teal)
-	d.input = d.edit("", 0x80, 24, 346, 672, 38)
+
+	d.current = d.edit(currentPath, "", multiline|readOnly)
+	d.shortLabel = d.label(shortTitle, "", bold, ink, white)
+	d.input = d.edit(shortInput, "", 0x80)
 	d.buttons("确认并继续", "取消整批")
 	d.selectEntry(0)
 	d.confirm = func() bool {
@@ -167,14 +167,14 @@ func shorten(entries []*Entry, edits map[string]string) bool {
 	return d.show(d.input)
 }
 func chooseDirection(b *Batch) Direction {
-	d := newDialog("选择本次转换方向", 558, 234)
-	d.label("同时发现明文和密文", 24, 15, 508, 42, heading, ink)
-	d.label(fmt.Sprintf("明文文件 %d 个　密文文件 %d 个", b.Plain, b.Cipher), 24, 60, 506, 26, bold, teal)
-	d.label(fmt.Sprintf("原名文件夹 %d 个　加密名文件夹 %d 个", b.PlainDirs, b.CipherDirs), 24, 87, 506, 26, regular, muted)
-	d.label("只处理选定方向的项目，其余会跳过。", 24, 118, 506, 26, regular, muted)
-	d.button("只加密明文", idConfirm, 24, 166, 160, 42)
-	d.button("只解密密文", idDismiss, 198, 166, 160, 42)
-	cancel := d.button("取消整批", 2, 372, 166, 162, 42)
+	d := newDialog("选择本次转换方向", mixedScreen)
+	d.label(formTitle, "同时发现明文和密文", heading, ink, white)
+	d.label(countFiles, fmt.Sprintf("明文文件 %d 个　密文文件 %d 个", b.Plain, b.Cipher), bold, blue, blueTint)
+	d.label(countDirs, fmt.Sprintf("原名文件夹 %d 个　加密名文件夹 %d 个", b.PlainDirs, b.CipherDirs), regular, muted, blueTint)
+	d.label(instructions, "只处理选定方向的项目，其余会跳过。", regular, muted, white)
+	d.button(accept, "只加密明文", idConfirm, surface)
+	d.button(dismiss, "只解密密文", idDismiss, surface)
+	cancel := d.button(cancelBatch, "取消整批", 2, surface)
 	var choice Direction
 	d.confirm = func() bool { choice = Encrypt; return true }
 	d.onDismiss = func() { choice = Decrypt }
@@ -182,10 +182,10 @@ func chooseDirection(b *Batch) Direction {
 	return choice
 }
 func skipConflicts(prompt conflictPrompt) bool {
-	d := newDialog(prompt.title, 660, 342)
-	d.label(prompt.heading, 24, 16, 610, 38, heading, ink)
-	d.label(prompt.advice, 24, 60, 610, 28, regular, muted)
-	list := d.edit(prompt.list, multiline|readOnly, 24, 100, 612, 158)
+	d := newDialog(prompt.title, conflictScreen)
+	d.label(formTitle, prompt.heading, heading, ink, white)
+	d.label(instructions, prompt.advice, regular, muted, white)
+	list := d.edit(items, prompt.list, multiline|readOnly)
 	d.buttons("跳过冲突并继续", "取消整批")
 	return d.show(list)
 }

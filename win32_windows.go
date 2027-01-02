@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 	"unsafe"
 )
 
@@ -120,7 +121,21 @@ func box(owner uintptr, text string, style uintptr) uintptr {
 	r, _, _ := user.NewProc("MessageBoxW").Call(owner, uintptr(unsafe.Pointer(wide(text))), uintptr(unsafe.Pointer(wide("隐匣 · YinXia"))), style)
 	return r
 }
-func warn(owner uintptr, text string)         { box(owner, text, 0x30) }
+func warn(owner uintptr, text string) {
+	// MessageBox has no scrolling. Use the same scrollable field as the
+	// conflict list for diagnostics containing long paths or many lines.
+	if owner != 0 && owner == app.h && dialog == nil &&
+		(utf8.RuneCountInString(text) > 80 || strings.Count(text, "\n") >= 3) {
+		d := newDialog("隐匣 · YinXia", noticeScreen)
+		d.label(formTitle, "提示", heading, amber, white)
+		d.edit(items, text, multiline|readOnly)
+		d.show(d.button(accept, "确定", idConfirm, surface))
+		return
+	}
+	box(owner, text, 0x30)
+}
+
+// Keep MB_DEFBUTTON2 ("No") on the native key safety confirmations.
 func confirm(owner uintptr, text string) bool { return box(owner, text, 0x124) == 6 }
 func runLoop(h uintptr, modal bool) {
 	for {
@@ -133,10 +148,21 @@ func runLoop(h uintptr, modal bool) {
 			}
 			return
 		}
-		handled, _, _ := isDialogMessage.Call(h, uintptr(unsafe.Pointer(&m)))
-		if handled == 0 {
-			translateMessage.Call(uintptr(unsafe.Pointer(&m)))
-			dispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
+		if m.Msg == 0x200 || m.Msg == 0x2a3 { // WM_MOUSEMOVE or WM_MOUSELEAVE
+			if v := currentView(h); v != nil {
+				v.trackButton(m)
+			}
+		}
+		if m.Msg == 0x100 && m.W == 13 && currentView(h).isButton(m.Hwnd) {
+			// An owner-drawn BUTTON need not report DLGC_DEFPUSHBUTTON.
+			// Route Enter only to the focused button, never to a default action.
+			send(m.Hwnd, 0xf5, 0, 0) // BM_CLICK
+		} else {
+			handled, _, _ := isDialogMessage.Call(h, uintptr(unsafe.Pointer(&m)))
+			if handled == 0 {
+				translateMessage.Call(uintptr(unsafe.Pointer(&m)))
+				dispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
+			}
 		}
 		if modal && dialog.closed {
 			return
