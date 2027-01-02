@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -36,6 +37,105 @@ func TestUIPathAndQueue(t *testing.T) {
 	if len(rows) != 1 || rows[0].status != pending {
 		t.Fatal(rows)
 	}
+}
+
+func TestUIBatchCompletion(t *testing.T) {
+	dir := t.TempDir()
+	good := sample(t, filepath.Join(dir, "报告.txt"), []byte("合成数据"))
+	bad := sample(t, filepath.Join(dir, "截断"), []byte(magic))
+	skip := sample(t, filepath.Join(dir, ".yinxia-tmp-sample"), []byte("保留"))
+	var rows fileRows
+	rows.add([]string{good, bad, skip})
+	paths, _ := rows.waiting()
+	key := newKey()
+	b := scan(t, paths...)
+	tracker := b.trackRows(paths)
+	log := []string{"上一批"}
+	appendLine := func(line string, _ Status) { log = append(log, line) }
+	s, err := prepare(t, b, key, Encrypt, nil).run(t.Context(), key, Options{
+		Report: func(r Result) {
+			appendLine(r.line(), r.Status)
+			tracker.report(r, func(i int, status Status) { rows[i].status = status })
+		},
+	})
+	if err != nil || s != (Summary{OK: 1, Failed: 1, Skipped: 1}) {
+		t.Fatal(s, err, log)
+	}
+	msg := rows.finishBatch(&s, err, appendLine)
+	if len(rows) != 0 || len(log) != 5 || log[0] != "上一批" || log[4] != msg || msg != "已完成　"+s.String() {
+		t.Fatal(rows, log, msg)
+	}
+	for i, want := range []string{"【成功】" + good, "【失败】" + bad, "【跳过】" + skip} {
+		if !strings.HasPrefix(log[i+1], want) {
+			t.Fatal(log)
+		}
+	}
+	rows.add([]string{bad})
+	if !slices.Equal(rows, fileRows{{bad, pending}}) {
+		t.Fatal("stale rows in next batch", rows)
+	}
+}
+
+func TestUICancelWholeBatch(t *testing.T) {
+	// Mixed directions, shortening and conflict prompts all return this
+	// outcome before Plan.run, without any per-item reports.
+	rows := fileRows{{"乙", pending}, {"甲", pending}}
+	before := slices.Clone(rows)
+	log := []string{"上一批"}
+	msg := rows.finishBatch(nil, context.Canceled, func(line string, _ Status) { log = append(log, line) })
+	if !slices.Equal(rows, before) || msg != "已取消，未改动文件" || !slices.Equal(log, []string{"上一批", msg}) {
+		t.Fatal(rows, log)
+	}
+}
+
+func TestUICancelDuringExecution(t *testing.T) {
+	dir := t.TempDir()
+	skip := sample(t, filepath.Join(dir, "已跳过"), []byte(magicID))
+	root := filepath.Join(dir, "部分处理")
+	done := sample(t, filepath.Join(root, "a"), []byte("成功"))
+	active := sample(t, filepath.Join(root, "b"), []byte("中断"))
+	next := sample(t, filepath.Join(root, "c"), []byte("稍后"))
+	other := filepath.Join(dir, "尚未处理")
+	sample(t, filepath.Join(other, "d"), []byte("稍后"))
+	// Select the parent and children separately, in a different order from
+	// the scan. Only the untouched child and the entire untouched root stay.
+	var rows fileRows
+	rows.add([]string{next, skip, root, active, other, done})
+	paths, _ := rows.waiting()
+	b := scan(t, paths...)
+	tracker := b.trackRows(paths)
+	update := func(i int, status Status) { rows[i].status = status }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	key := newKey()
+	var log []string
+	appendLine := func(line string, _ Status) { log = append(log, line) }
+	s, err := prepare(t, b, key, Encrypt, nil).run(ctx, key, Options{
+		StartFile: func(path string) {
+			tracker.startFile(path, update)
+			if path == active {
+				cancel()
+			}
+		},
+		Report: func(r Result) {
+			appendLine(r.line(), r.Status)
+			tracker.report(r, update)
+		},
+	})
+	if err != context.Canceled || s != (Summary{OK: 1, Skipped: 6}) {
+		t.Fatal(s, err, log)
+	}
+	msg := rows.finishBatch(&s, err, appendLine)
+	if !slices.Equal(rows, fileRows{{next, pending}, {other, pending}}) ||
+		len(log) != 8 || !strings.HasPrefix(log[0], "【跳过】"+skip) || !strings.HasPrefix(log[1], "【成功】"+done) ||
+		!strings.HasPrefix(log[3], "【跳过】"+next) || log[7] != msg || msg != "已取消　"+s.String() || string(read(t, active)) != "中断" {
+		t.Fatal(rows, log)
+	}
+	retry, indices := rows.waiting()
+	if !slices.Equal(indices, []int{0, 1}) {
+		t.Fatal(indices)
+	}
+	run(t, prepare(t, scan(t, retry...), key, Encrypt, nil), key, Options{}, Summary{OK: 3})
 }
 
 func TestUIDirection(t *testing.T) {
@@ -315,7 +415,9 @@ func TestUIRowReports(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "目录")
 	child := sample(t, filepath.Join(root, "正常"), []byte("测试"))
 	bad := sample(t, filepath.Join(root, "截断"), []byte(magic))
-	paths := []string{child, root, bad}
+	// collect normalizes this alias before linking it to the child entry.
+	alias := root + string(filepath.Separator) + "." + string(filepath.Separator) + filepath.Base(child)
+	paths := []string{child, root, bad, alias}
 	b := scan(t, paths...)
 	tracker := b.trackRows(paths)
 	status := make([]Status, len(paths))
@@ -323,7 +425,7 @@ func TestUIRowReports(t *testing.T) {
 	for _, r := range run(t, prepare(t, b, k, Encrypt, nil), k, Options{}, Summary{OK: 1, Failed: 1, Skipped: 1}) {
 		tracker.report(r, func(i int, s Status) { status[i] = s })
 	}
-	if !reflect.DeepEqual(status, []Status{Success, Failure, Failure}) {
+	if !reflect.DeepEqual(status, []Status{Success, Failure, Failure, Success}) {
 		t.Fatal(status)
 	}
 }

@@ -51,6 +51,7 @@ type Result struct {
 	Status               Status
 	Path, Target, Detail string
 	Err                  error // also preserves prior errors when a directory conflict skips this item
+	NotStarted           bool  // cancellation reached this job before processing began
 	Published, Plaintext bool
 	RestoredDir          bool
 	Verification         Verification

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -48,8 +49,7 @@ type fileRow struct {
 }
 type fileRows []fileRow
 
-// Results stay on screen. Only an explicit new selection requeues a finished
-// row. Leave case, hard-link and 8.3 identity decisions to collect.
+// Leave case, hard-link and 8.3 identity decisions to collect.
 func (rows *fileRows) add(paths []string) {
 	at := make(map[string]int, len(*rows))
 	for i, row := range *rows {
@@ -84,6 +84,34 @@ func (rows fileRows) waiting() (paths []string, indices []int) {
 	return
 }
 
+// Run on the UI thread after the last report. A nil summary means conversion
+// never started, including cancellation at any of the confirmation dialogs.
+func (rows *fileRows) finishBatch(summary *Summary, err error, appendLine func(string, Status)) string {
+	var msg string
+	switch {
+	case summary == nil:
+		if errors.Is(err, context.Canceled) {
+			msg = "已取消，未改动文件"
+		} else {
+			msg = "未开始转换　" + err.Error()
+		}
+	case err == nil:
+		*rows = nil
+		msg = "已完成　" + summary.String()
+	default:
+		// Keep only untouched selections. A partially processed directory
+		// can contain converted files even if its own rename never started.
+		*rows = slices.DeleteFunc(*rows, func(row fileRow) bool { return row.status != pending })
+		if errors.Is(err, context.Canceled) {
+			msg = "已取消　" + summary.String()
+		} else {
+			msg = "转换已停止　" + summary.String() + "　" + err.Error()
+		}
+	}
+	appendLine(msg, "")
+	return msg
+}
+
 // A row represents a selected root, while the log includes every descendant.
 // Use the actual scanner links so that aliases and overlapping selections
 // receive the same results, even after a directory has changed its name.
@@ -102,13 +130,22 @@ type rowState struct {
 func (b *Batch) trackRows(paths []string) *rowProgress {
 	t := &rowProgress{map[string]*Entry{}, map[*Entry]*rowState{}, map[*Entry]int{}}
 	for i, path := range paths {
-		if e := b.selections[path]; e != nil {
-			if t.selected[e] == nil {
-				t.selected[e] = new(rowState)
+		e := b.selections[path]
+		if e == nil {
+			// collect keys selections by the absolute path, which Windows
+			// can normalize even when the input already has a drive letter.
+			if root, err := filepath.Abs(path); err == nil {
+				e = b.selections[root]
 			}
-			row := t.selected[e]
-			row.indices = append(row.indices, i)
 		}
+		if e == nil {
+			continue
+		}
+		if t.selected[e] == nil {
+			t.selected[e] = new(rowState)
+		}
+		row := t.selected[e]
+		row.indices = append(row.indices, i)
 	}
 	// The scan is postorder. Accumulate subtree sizes in a single pass.
 	for _, e := range b.entries {
@@ -140,6 +177,10 @@ func (t *rowProgress) startFile(path string, update func(int, Status)) {
 }
 
 func (t *rowProgress) report(r Result, update func(int, Status)) {
+	// The log still records these skips, but an untouched row stays pending.
+	if r.NotStarted {
+		return
+	}
 	for e := t.byPath[r.Path]; e != nil; e = e.parent {
 		row := t.selected[e]
 		if row == nil {

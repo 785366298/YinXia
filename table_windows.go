@@ -107,7 +107,11 @@ func (a *application) cell(i, col int, value string) {
 }
 
 func (a *application) refreshTable() {
-	send(a.table, 0xb, 0, 0) // WM_SETREDRAW
+	// WM_SETREDRAW(TRUE) can make a hidden control visible on another tab.
+	visible := a.visible(fileTable)
+	if visible {
+		send(a.table, 0xb, 0, 0) // WM_SETREDRAW
+	}
 	send(a.table, lvmDeleteAll, 0, 0)
 	for i, row := range a.rows {
 		a.cell(i, 0, filepath.Base(row.path))
@@ -115,9 +119,11 @@ func (a *application) refreshTable() {
 		a.cell(i, 2, strconv.Itoa(i+1))
 		a.cell(i, 3, string(row.status))
 	}
-	send(a.table, 0xb, 1, 0)
-	a.tableWidths(a.table)
-	invalidate.Call(a.table, 0, 1)
+	if visible {
+		send(a.table, 0xb, 1, 0)
+		a.tableWidths(a.table)
+		invalidate.Call(a.table, 0, 1)
+	}
 }
 
 func (a *application) selectPage(page part) {

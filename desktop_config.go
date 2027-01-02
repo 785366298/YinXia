@@ -68,14 +68,15 @@ func (c *desktopConfig) accept(line string) bool {
 	if c.seen[key] {
 		return false
 	}
-	c.seen[key] = true
-	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
-		value = value[1 : len(value)-1]
+	value, ok = desktopValue(key, value)
+	if !ok {
+		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "", "待填写", "待填", "待定", "草稿", "todo", "tbd", "placeholder":
 		return false
 	}
+	c.seen[key] = true
 	switch key {
 	case "localizedresourcename":
 		c.name = value
@@ -101,6 +102,32 @@ func (c *desktopConfig) accept(line string) bool {
 		return err == nil
 	}
 	return false
+}
+
+func desktopValue(key, value string) (string, bool) {
+	if !strings.ContainsAny(value, `"'`) {
+		// Keep trailing spaces on unquoted names so validation can reject them.
+		return value, true
+	}
+	value = strings.TrimRight(value, " \t")
+	quoted := value
+	ref := (key == "localizedresourcename" || key == "infotip") && strings.HasPrefix(value, "@")
+	if ref {
+		quoted = value[1:]
+	}
+	if len(quoted) < 2 || (quoted[0] != '"' && quoted[0] != '\'') {
+		return "", false
+	}
+	inner, rest, closed := strings.Cut(quoted[1:], quoted[:1])
+	if !closed || strings.ContainsAny(inner, `"'`) {
+		return "", false
+	}
+	if rest == "" && !ref {
+		return inner, true
+	}
+	// Only IconResource="path",index and @"module",index can quote just
+	// the path. Leave both parts intact for path and integer validation.
+	return value, (key == "iconresource" || ref) && quoted[0] == '"' && strings.HasPrefix(rest, ",")
 }
 
 func desktopIndex(value string) bool {

@@ -7,6 +7,7 @@ import (
 	"context"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -103,7 +104,10 @@ func TestWindowsWorkspace(t *testing.T) {
 	}
 	flush()
 	enc := only(t, root)
-	if a.rows[0].status != Success || get(a.runButton) != "执行" || enabled(locked) || !strings.Contains(get(a.log), plain) {
+	firstLog := get(a.log)
+	if len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 || get(a.runButton) != "执行" || enabled(locked) ||
+		!strings.Contains(firstLog, "【成功】"+plain) || !strings.Contains(firstLog, "【跳过】"+root) ||
+		!strings.HasPrefix(get(a.status), "已完成") {
 		t.Fatal("missing encryption result", a.rows, get(a.log))
 	}
 	a.command(idSettingsTab)
@@ -119,18 +123,46 @@ func TestWindowsWorkspace(t *testing.T) {
 		t.Fatal("direction or duplicate row", a.rows)
 	}
 	a.command(idExecute)
+	a.command(idLogTab)
 	flush()
-	if only(t, root) != plain || string(read(t, plain)) != "合成样本" || !strings.Contains(get(a.log), enc) {
-		t.Fatal("missing decryption result")
+	style, _, _ := user.NewProc("GetWindowLongPtrW").Call(a.table, ^uintptr(15))
+	log := get(a.log)
+	if only(t, root) != plain || string(read(t, plain)) != "合成样本" || !strings.HasPrefix(log, firstLog) ||
+		!strings.Contains(log, "【成功】"+enc) || strings.Count(log, "已完成　") != 2 ||
+		a.tab != logTab || style&0x10000000 != 0 || len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 {
+		t.Fatal("unexpected state on log tab after decryption", a.tab, a.rows, log)
 	}
+	a.addPaths([]string{root})
+	flush()
 	a.command(idClearRows)
-	if len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 || get(a.log) == "" {
+	if len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 || get(a.log) != log {
 		t.Fatal("clear rows")
 	}
 	a.command(idLogTab)
 	a.command(idClearLog)
 	if get(a.log) != "" || get(a.input) != "" || get(a.output) != "" {
 		t.Fatal("clear log or names")
+	}
+}
+
+func TestWindowsCancelBeforeExecution(t *testing.T) {
+	a, flush := newTestWorkspace(t)
+	dir := t.TempDir()
+	plain := sample(t, filepath.Join(dir, "明文"), []byte("合成样本"))
+	cipher := oppositeSample(t, a.key, Encrypt)
+	a.addPaths([]string{plain, cipher})
+	flush()
+	before := slices.Clone(a.rows)
+	a.appendLine("上一批", "")
+	// Hold the scanner until cancellation so no real modal dialog opens.
+	a.scans.Lock()
+	a.command(idExecute)
+	a.command(idExecute)
+	a.scans.Unlock()
+	flush()
+	if !slices.Equal(a.rows, before) || send(a.table, lvm+4, 0, 0) != 2 || get(a.runButton) != "执行" ||
+		!strings.HasPrefix(get(a.log), "上一批") || !strings.Contains(get(a.log), "已取消，未改动文件") {
+		t.Fatal(a.rows, get(a.log))
 	}
 }
 
@@ -171,8 +203,8 @@ func TestWindowsManualDirection(t *testing.T) {
 		}
 		a.command(idExecute)
 		flush()
-		if get(a.pathBox) != "" || len(a.rows) != 1 || a.rows[0] != (fileRow{path, Skipped}) ||
-			!strings.Contains(get(a.log), "本次"+want.verb()) || a.manual != 0 {
+		if get(a.pathBox) != "" || len(a.rows) != 0 || send(a.table, lvm+4, 0, 0) != 0 ||
+			!strings.Contains(get(a.log), "本次"+want.verb()) || !strings.Contains(get(a.log), "【跳过】"+path) || a.manual != 0 {
 			t.Fatal("unexpected execution or reset", a.rows, a.manual, get(a.log))
 		}
 		if only(t, filepath.Dir(path)) != path || !bytes.Equal(read(t, path), before) {

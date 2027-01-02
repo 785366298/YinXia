@@ -73,6 +73,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		var err error
 		switch {
 		case ctx.Err() != nil:
+			r.NotStarted = true
 			r.Status, r.Detail = Skipped, "已取消"
 		case j.parentConflict:
 			r.Status, r.Detail = Skipped, "所在文件夹重名，保留全部内容"

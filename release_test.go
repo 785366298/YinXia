@@ -27,7 +27,7 @@ func TestCipherLikeFileDocumentation(t *testing.T) {
 
 func TestReleaseDocumentationAndManifest(t *testing.T) {
 	const platform = "Windows 10 1607 及以上版本或 Windows 11，amd64"
-	if version != "1.0.9" {
+	if version != "1.0.10" {
 		t.Fatal("application version", version)
 	}
 	for _, file := range []string{"README.md", "使用说明.md", "DELIVERY.md"} {

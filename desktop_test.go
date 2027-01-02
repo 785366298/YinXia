@@ -69,6 +69,58 @@ func checkDesktopPreserved(t *testing.T, data []byte, reason string) {
 	}
 }
 
+func TestDesktopQuotedInfoTipRoundTrip(t *testing.T) {
+	// A valid display name would authorize cleanup if the bad tip were missed.
+	const prefix = desktopSection + "中文名\r\nInfoTip="
+	for _, tip := range []struct{ label, value string }{
+		{"empty", "\"\""},
+		{"todo", "\"TODO\""},
+		{"singleEmpty", "''"},
+		{"singleTodo", "'tOdO'"},
+		{"blank", "\" \t\""},
+		{"draft", " \t\" 待填写 \""},
+	} {
+		for _, tail := range []struct{ label, space string }{
+			{"none", ""}, {"space", " "}, {"tab", "\t"}, {"mixed", " \t "},
+		} {
+			ini := prefix + tip.value + tail.space + "\r\n"
+			label := tip.label + "/" + tail.label
+			t.Run("UTF8/"+label, func(t *testing.T) {
+				checkDesktopPreserved(t, []byte(ini), errDesktopOrdinary.Error())
+			})
+			t.Run("UTF16LE/"+label, func(t *testing.T) {
+				checkDesktopPreserved(t, wideINI(ini), errDesktopOrdinary.Error())
+			})
+		}
+	}
+}
+
+func TestDesktopAmbiguousQuotesRoundTrip(t *testing.T) {
+	const name = desktopSection + "中文名\n"
+	const icon = "[.ShellClassInfo]\nIconResource=keep.ico,0\n"
+	for _, tc := range []struct{ label, ini string }{
+		{"lone", name + "InfoTip='"},
+		{"openSingle", name + "InfoTip='说明 \t"},
+		{"openDouble", name + "InfoTip=\"说明"},
+		{"closeOnly", name + "InfoTip=说明\" "},
+		{"mismatch", name + "InfoTip='说明\""},
+		{"embedded", name + "InfoTip=\"甲\"乙\""},
+		{"nested", name + "InfoTip=\"'TODO'\" "},
+		{"adjacent", name + "InfoTip=\"甲\"\"乙\""},
+		{"suffix", name + "InfoTip=\"说明\" \t备注"},
+		{"suffixIndex", name + "InfoTip=\"说明\",0"},
+		{"afterIcon", icon + "InfoTip=\"\" \t备注"},
+		{"unclosedName", icon + "LocalizedResourceName='中文名"},
+		{"mixedPath", name + "IconResource=\"my'icon.ico\",0"},
+		{"nestedPath", name + "IconResource='\"keep.ico\",0'"},
+		{"reference", name + "InfoTip=@\"a'b.dll\",-1"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			checkDesktopPreserved(t, []byte(tc.ini), errDesktopOrdinary.Error())
+		})
+	}
+}
+
 func TestDesktopOrdinaryRoundTrip(t *testing.T) {
 	const section = "[.ShellClassInfo]\n"
 	for _, tc := range []struct {
@@ -91,6 +143,7 @@ func TestDesktopOrdinaryRoundTrip(t *testing.T) {
 		{"device", []byte(desktopSection + "Nul.txt")},
 		{"path", []byte(desktopSection + "../escape")},
 		{"trailingSpace", []byte(desktopSection + "Folder ")},
+		{"spaceInsideQuotes", []byte(desktopSection + "\"Folder \" \t")},
 		{"reserved", []byte(desktopSection + ".yinxia-tmp-demo")},
 		{"long", []byte(desktopSection + strings.Repeat("中", 54))},
 		{"largeLine", []byte(desktopSection + strings.Repeat("x", 70<<10))},
@@ -113,6 +166,7 @@ func TestDesktopOrdinaryRoundTrip(t *testing.T) {
 		{"badIconPath", []byte(section + "IconResource=bad?.ico,1")},
 		{"indexOverflow", []byte(section + "IconResource=x.ico\nIconIndex=2147483648")},
 		{"badInlineIndex", []byte(section + "IconResource=foo.ico,待填写")},
+		{"quotedPathBadIndex", []byte(section + "IconResource=\"keep.ico\",0备注")},
 		{"conflictingIndices", []byte(section + "IconResource=foo.ico,0\nIconIndex=1")},
 		{"orphanIndex", []byte(desktopSection + "中文名\nIconIndex=0")},
 		{"hiddenAfterSpaces", []byte(desktopSection + "中文名\n" + strings.Repeat(" ", 65536) + "记录=保留;备注")},
@@ -167,8 +221,12 @@ func TestDesktopRoundTrip(t *testing.T) {
 		{"case", []byte("\xef\xbb\xbf[.shellclassInfo]\r\n; comment\n localizedresourcename = \"DISK\"\n"), "DISK", desktopSuccess},
 		{"same", []byte(desktopSection + "Disk\r\nInfoTip=内容"), "Disk", "保留原文件夹名"},
 		{"nameOnly", []byte(desktopSection + "中文名"), "中文名", desktopSuccess},
+		{"quotedName", wideINI(desktopSection + "\t\"中文名\" \t"), "中文名", desktopSuccess},
+		{"quotedTip", []byte(desktopSection + "中文名\nInfoTip= \t'相册说明'\t "), "中文名", desktopSuccess},
+		{"quotedModule", []byte(desktopSection + "中文名\nInfoTip=@\"local module.dll\",-1"), "中文名", desktopSuccess},
 		{"icons", []byte("[.ShellClassInfo]\nIconResource=keep.ico,0"), "Disk", "保留原文件夹名"},
 		{"iconWithPath", []byte("[.ShellClassInfo]\nIconResource=\"C:\\My Icons\\keep.ico\",0\nIconIndex=0"), "Disk", "保留原文件夹名"},
+		{"quotedIcon", wideINI("[.ShellClassInfo]\r\nIconResource= \"keep.ico,0\"\t "), "Disk", "保留原文件夹名"},
 		{"iconIndex", []byte("[.ShellClassInfo]\nIconResource=%SystemRoot%\\system32\\shell32.dll\nIconIndex=-123"), "Disk", "保留原文件夹名"},
 		{"legacyIcon", []byte("[.ShellClassInfo]\nIconIndex=0\nIconFile=keep.ico"), "Disk", "保留原文件夹名"},
 		{"resource", wideINI(desktopSection + "@yinxia-nonexistent-test.dll,-142"), "Disk", "无法解析资源引用，显示名可能变回磁盘名"},

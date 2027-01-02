@@ -245,6 +245,33 @@ func TestV108Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the original v1.0.9 converter, key 00..1f, 8-byte chunks.
+// The final space after the quoted placeholder must survive decryption.
+func TestV109Compatibility(t *testing.T) {
+	const folder = "yx-HgvKWO4zGBW-u-DZ5DO3DLYt2kN92EW8utYVszCWSVe_bQ"
+	const file = "yx-sQ8ijg94L1JqF2yhdulQHLB2tHL3KPnXhvX3FnIUmfTSe5-iG5jY.yinxia"
+	const data = "WUlOWElBDQoBrpHPOfGeyVpmgdaQ6JsfSQAAAAgAAAAAAAAART55eC1zUThpamc5NEwxSnFGMnloZHVsUUhMQjJ0SEwzS1BuWGh2WDNGbklVbWZUU2U1LWlHNWpZLnlpbnhpYeJnPn4SltazWhg5b+0ghBuzOvQjy0ZyQHoqqVi3GKtQBxVVed5iyn++b3AOBNVswuWiCRfXCuUT5ft3iIUgXHm3add/lGSbj/iUijWNmYL3JlbNf12vEze6lZEIQ11qZ89p6LwvfYVVLYpVL8UZe5FnevMauggDg1zXB0er2LH4KcUtiXCihvnt5zHXjHOrG12Q6JnGChAAnPLR0gYQozwHBc+KAR3ovQbWZebmCKcrB/+5bFj2cOMLM58jHhJ0TaBuUMMuvP37AC8Zlkx0P5M/R3DzZw=="
+	const draft = "[.ShellClassInfo]\r\nLocalizedResourceName=中文名\r\nInfoTip=\"TODO\" \r\n"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "底稿\r\ndesktop.ini" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "底稿", desktopFile) || string(read(t, path)) != draft {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {

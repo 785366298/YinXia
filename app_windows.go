@@ -131,7 +131,7 @@ func (a *application) workspace() {
 	a.label(aboutStart, "1   拖入文件或文件夹，或在上方输入完整路径后按回车。", regular, ink, white)
 	a.label(aboutDirection, "2   核对文件列表和方向。混合明文与密文时，执行前选择一个方向。", regular, ink, white)
 	a.label(aboutFolders, "3   文件名随内容一起加密。取消「加密文件夹」可保留各层文件夹名。", regular, ink, white)
-	a.label(aboutLog, "4   点「执行」，在「执行日志」查看逐项结果。取消后已完成的操作仍会保留。", regular, ink, white)
+	a.label(aboutLog, "4   执行完毕自动清空列表，逐项结果留在「执行日志」。取消不会撤销已完成的操作。", regular, ink, white)
 	a.label(aboutKey, "请先备份密钥和文件。可在「设置」核对指纹，或粘贴乱码名查看原名。", regular, muted, white)
 	a.label(limits, fmt.Sprintf("原名上限（UTF-8）    文件 %d 字节（含扩展名）    文件夹 %d 字节    单文件上限 10 GiB", maxFileName, maxDirName), small, blue, white)
 
@@ -411,30 +411,18 @@ func (a *application) start() {
 		summary, err := a.processBatch(ctx, k, paths, indices, manual, keepDirs)
 		a.queue.enqueue(func() {
 			user.NewProc("KillTimer").Call(h, workTimer)
-			msg := summary
-			switch {
-			case errors.Is(err, context.Canceled):
-				if msg == "" {
-					msg = "已取消，未改动文件"
-				} else {
-					msg = "已取消　" + msg
+			msg := a.rows.finishBatch(summary, err, a.appendLine)
+			if summary != nil {
+				if len(a.rows) == 0 {
+					a.manual = 0
+					a.syncRadio(Encrypt)
 				}
-			case err != nil:
-				if msg == "" {
-					msg = "未开始转换　" + err.Error()
-				} else {
-					msg = "转换已停止　" + msg + "　" + err.Error()
-				}
-			default:
-				msg = "已完成　" + msg
+				// Keep the current tab and summary, without starting a preview.
+				a.refreshTable()
 			}
 			set(a.status, msg)
-			a.appendLine(msg, "")
 			cancel()
 			a.cancel = nil
-			if summary != "" {
-				a.manual = 0
-			}
 			a.busy(false)
 		}, false)
 	})
@@ -454,11 +442,11 @@ func wakeUI(h uintptr) error {
 	return nil
 }
 
-func (a *application) processBatch(ctx context.Context, k *Key, paths []string, indices []int, manual Direction, keepDirs bool) (string, error) {
+func (a *application) processBatch(ctx context.Context, k *Key, paths []string, indices []int, manual Direction, keepDirs bool) (*Summary, error) {
 	q, h := &a.queue, a.h
 	b, err := a.collect(ctx, paths, keepDirs)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	action, mixed := manual.resolve(b)
 	if mixed {
@@ -469,10 +457,10 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 				a.manual = action
 			}
 		}); err != nil {
-			return "", err
+			return nil, err
 		}
 		if action == 0 {
-			return "", context.Canceled
+			return nil, context.Canceled
 		}
 	}
 	if err := q.enqueue(func() {
@@ -481,7 +469,7 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 			set(a.status, "正在检查名称与目标冲突…")
 		}
 	}, false); err != nil {
-		return "", err
+		return nil, err
 	}
 	edits := map[string]string{}
 	var long []*Entry
@@ -491,15 +479,15 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 	var p *Plan
 	for {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		if len(long) > 0 {
 			var ok bool
 			if err := q.ask(ctx, func() { ok = shorten(long, edits) }); err != nil {
-				return "", err
+				return nil, err
 			}
 			if !ok {
-				return "", context.Canceled
+				return nil, context.Canceled
 			}
 		}
 		p, err = b.prepare(ctx, k, action, edits)
@@ -507,21 +495,21 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 			break
 		}
 		if len(long) == 0 || ctx.Err() != nil {
-			return "", err
+			return nil, err
 		}
 		message := err.Error()
 		if err := q.ask(ctx, func() { warn(h, message) }); err != nil {
-			return "", err
+			return nil, err
 		}
 	}
 	if len(p.Conflicts) > 0 {
 		prompt := p.conflictPrompt()
 		var skip bool
 		if err := q.ask(ctx, func() { skip = skipConflicts(prompt) }); err != nil {
-			return "", err
+			return nil, err
 		}
 		if !skip {
-			return "", context.Canceled
+			return nil, context.Canceled
 		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
@@ -587,7 +575,7 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 		},
 	})
 	if uiErr != nil {
-		return s.String(), uiErr
+		return &s, uiErr
 	}
-	return s.String(), err
+	return &s, err
 }
