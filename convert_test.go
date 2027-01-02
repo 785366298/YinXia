@@ -506,6 +506,10 @@ func TestDirectoryConflictKeepsContents(t *testing.T) {
 	old := read(t, child)
 	existing := sample(t, filepath.Join(root, "other"), []byte("existing"))
 	plan := prepare(t, scan(t, enc), k, Decrypt, nil)
+	if list := plan.conflictPrompt().list; !strings.Contains(list, "已有文件夹") ||
+		!strings.Contains(list, enc) || !strings.Contains(list, root) || strings.Contains(list, "同批重名") {
+		t.Fatal(list)
+	}
 	run(t, plan, k, Options{SkipConflicts: true}, Summary{Skipped: 2})
 	if !bytes.Equal(old, read(t, child)) || string(read(t, existing)) != "existing" {
 		t.Fatal("directory skip")

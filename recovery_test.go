@@ -9,7 +9,147 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
 )
+
+func TestDecryptConflictPrompt(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	encryptAs := func(name, alias string) string {
+		t.Helper()
+		path := sample(t, filepath.Join(dir, name), []byte(alias))
+		result := run(t, prepare(t, scan(t, path), k, Encrypt, nil), k, Options{}, Summary{OK: 1})[0]
+		moved := filepath.Join(dir, alias)
+		if err := os.Rename(result.Target, moved); err != nil {
+			t.Fatal(err)
+		}
+		return moved
+	}
+	a := encryptAs("报告.txt", "甲.bin")
+	b := encryptAs("报告.txt", "乙.bin")
+	c := encryptAs("笔记.txt", "丙.bin")
+	report := filepath.Join(dir, "报告.txt")
+	note := sample(t, filepath.Join(dir, "笔记.txt"), []byte("existing"))
+	before := [][]byte{read(t, a), read(t, b), read(t, c)}
+
+	p := prepare(t, scan(t, a, b), k, Decrypt, nil)
+	prompt := p.conflictPrompt()
+	if len(p.Conflicts) != 2 || !slices.Contains(p.Conflicts, a) || !slices.Contains(p.Conflicts, b) ||
+		!strings.Contains(prompt.heading, "1 组") || !strings.Contains(prompt.list, "恢复目标") ||
+		strings.Count(prompt.list, "来源　") != 2 ||
+		!strings.Contains(prompt.list, "第 1 组") || !strings.Contains(prompt.list, "同批重名") ||
+		strings.Contains(prompt.list, "已有文件") || strings.Count(prompt.list, report) != 1 ||
+		strings.Count(prompt.list, a) != 1 || strings.Count(prompt.list, b) != 1 {
+		t.Errorf("expected one target and two sources, got %+v", prompt)
+	}
+	if s, err := p.run(t.Context(), k, Options{}); !errors.Is(err, conflictsPending) || s != (Summary{}) {
+		t.Fatal(s, err)
+	}
+
+	// Interleave two groups. A destination may be both occupied and requested twice.
+	sample(t, report, []byte("keep"))
+	p = prepare(t, scan(t, a, c, b), k, Decrypt, nil)
+	prompt = p.conflictPrompt()
+	first, second, ok := strings.Cut(prompt.list, "第 2 组")
+	if !ok || !strings.Contains(prompt.heading, "2 组") || !strings.Contains(first, "已有文件") ||
+		!strings.Contains(first, "同批重名") || strings.Count(first, report) != 1 ||
+		!strings.Contains(first, a) || !strings.Contains(first, b) || strings.Contains(first, c) ||
+		!strings.Contains(second, "已有文件") || strings.Contains(second, "同批重名") ||
+		!strings.Contains(second, note) || !strings.Contains(second, c) {
+		t.Errorf("wrong group or reason in %+v", prompt)
+	}
+	run(t, p, k, Options{SkipConflicts: true}, Summary{Skipped: 3})
+	for i, path := range []string{a, b, c} {
+		if !bytes.Equal(read(t, path), before[i]) {
+			t.Fatal("changed ciphertext", path)
+		}
+	}
+	if len(contents(t, dir)) != 5 || string(read(t, report)) != "keep" || string(read(t, note)) != "existing" {
+		t.Fatal("changed occupied target")
+	}
+}
+
+func TestFoldNameMatchesEqualFold(t *testing.T) {
+	// Check every nontrivial transition in the toolchain's Unicode tables.
+	for r := rune(0); r <= unicode.MaxRune; r++ {
+		next := unicode.SimpleFold(r)
+		if next == r {
+			continue
+		}
+		key := foldName(string(r))
+		if key != foldName(string(next)) || !strings.EqualFold(string(r), key) {
+			t.Fatalf("inconsistent fold for %U and %U", r, next)
+		}
+	}
+	for _, pair := range [][2]string{
+		{"Straße", "STRAẞE"}, {"Été", "ÉTÉ"}, {"Σ", "ς"}, {"σ", "ς"}, {"K", "K"},
+		{"Straße", "STRASSE"}, {"é", "e\u0301"}, {"I", "ı"}, {"a", "b"},
+	} {
+		a, b := pair[0], pair[1]
+		if (foldName(a) == foldName(b)) != strings.EqualFold(a, b) {
+			t.Errorf("unexpected equivalence for %q and %q", a, b)
+		}
+	}
+}
+
+func TestUnicodeShortNames(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	a := sample(t, filepath.Join(dir, strings.Repeat("a", maxFileName+1)), []byte("A"))
+	b := sample(t, filepath.Join(dir, strings.Repeat("b", maxFileName+1)), []byte("B"))
+	batch := scan(t, a, b)
+	for _, pair := range [][2]string{{"Straße", "STRAẞE"}, {"Été", "ÉTÉ"}} {
+		t.Run(pair[0], func(t *testing.T) {
+			short := map[string]string{a: pair[0], b: pair[1]}
+			if _, err := batch.prepare(t.Context(), k, Encrypt, short); err == nil || !strings.Contains(err.Error(), "冲突") {
+				t.Fatal("expected short name conflict", short, err)
+			}
+		})
+	}
+	if len(contents(t, dir)) != 2 || string(read(t, a)) != "A" || string(read(t, b)) != "B" {
+		t.Fatal("preflight changed sources")
+	}
+	existing := sample(t, filepath.Join(dir, "Straße"), []byte("keep"))
+	if _, err := scan(t, a).prepare(t.Context(), k, Encrypt, map[string]string{a: "STRAẞE"}); err == nil || !strings.Contains(err.Error(), "冲突") {
+		t.Error("short name conflicts with existing name", err)
+	}
+	other := t.TempDir()
+	c := sample(t, filepath.Join(other, filepath.Base(a)), []byte("C"))
+	short := map[string]string{a: "报告.txt", b: "笔记.txt", c: "报告.txt"}
+	p := prepare(t, scan(t, a, b, c), k, Encrypt, short)
+	files := run(t, p, k, Options{}, Summary{OK: 3})
+	p = prepare(t, scan(t, files[0].Target, files[1].Target, files[2].Target), k, Decrypt, nil)
+	run(t, p, k, Options{}, Summary{OK: 3})
+	if string(read(t, filepath.Join(dir, "报告.txt"))) != "A" || string(read(t, filepath.Join(dir, "笔记.txt"))) != "B" ||
+		string(read(t, filepath.Join(other, "报告.txt"))) != "C" || string(read(t, existing)) != "keep" {
+		t.Fatal("wrong files restored")
+	}
+}
+
+func TestUnicodeRecoveryNames(t *testing.T) {
+	k := newKey()
+	dir := t.TempDir()
+	first := sample(t, filepath.Join(dir, "Straße"), []byte("first"))
+	auto(t, k, first, 1, 0)
+	a := only(t, dir)
+	second := sample(t, filepath.Join(dir, "STRAẞE"), []byte("second"))
+	mixed := prepare(t, scan(t, a, second), k, Encrypt, nil)
+	if mixed.recoveryGroups != 1 || len(mixed.Conflicts) != 2 {
+		t.Error("missed recovery name conflict", mixed.Conflicts)
+	}
+	occupied := prepare(t, scan(t, a), k, Decrypt, nil)
+	if len(occupied.Conflicts) != 1 || !strings.Contains(occupied.conflictPrompt().list, "已有文件") {
+		t.Error("missed existing target", occupied.Conflicts)
+	}
+	b := run(t, prepare(t, scan(t, second), k, Encrypt, nil), k, Options{}, Summary{OK: 1})[0].Target
+	planned := prepare(t, scan(t, a, b), k, Decrypt, nil)
+	prompt := planned.conflictPrompt()
+	if len(planned.Conflicts) != 2 || !strings.Contains(prompt.heading, "1 组") || !strings.Contains(prompt.list, "同批重名") ||
+		!strings.Contains(prompt.list, a) || !strings.Contains(prompt.list, b) || !strings.Contains(prompt.list, "STRAẞE") {
+		t.Fatal("missed planned target conflict", prompt)
+	}
+	run(t, planned, k, Options{SkipConflicts: true}, Summary{Skipped: 2})
+}
 
 func TestCaseDistinctParents(t *testing.T) {
 	for _, tc := range []struct {

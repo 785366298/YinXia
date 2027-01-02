@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 type Direction uint8
@@ -52,6 +53,7 @@ var errProtected = errors.New("拒绝处理程序自身或密钥存放目录")
 // that a file has been restored or that its contents are damaged.
 const checkRestoredFile = "请先保留副本，核对恢复清单和内容，确认后换普通名再转换。"
 const legacyHint = "若这是旧版改短名后解密成功的文件，内容已恢复。" + checkRestoredFile
+const legacyDirHint = "请先核对密钥指纹。若这是旧版特殊目录名，请核对上次清单中的恢复成功记录和目录内容，确认已恢复后再改用普通目录名。请勿改动尚未解密的目录名。"
 
 var errStageName = errors.New("此名称保留给暂存文件，来源不明请另行核实。" + legacyHint)
 var errCipherLikeName = errors.New("名称像密文，但未识别到密文头。" + legacyHint)
@@ -352,13 +354,18 @@ type job struct {
 	*Entry
 	target         string
 	problem        error
-	conflict       bool
+	targetGroup    *targetConflict
 	recoveryGroup  int // one-based, zero when the recovery name is unique
 	parentConflict bool
 }
+
+func (j *job) hasConflict() bool {
+	return j.targetGroup != nil || j.recoveryGroup != 0
+}
+
 type Plan struct {
 	jobs           []*job
-	Conflicts      []string
+	Conflicts      []string // source paths, one per conflicting job
 	recoveryGroups int
 	action         Direction
 	key            *Key
@@ -383,8 +390,22 @@ func (index nameIndex) lookup(j *job, key nameKey) *job {
 	return nil
 }
 
+// SimpleFold visits an EqualFold class in increasing order, wrapping back
+// to its smallest rune. Use that rune only for comparison, never for output.
+func foldName(name string) string {
+	return strings.Map(func(r rune) rune {
+		for {
+			next := unicode.SimpleFold(r)
+			if next <= r {
+				return next
+			}
+			r = next
+		}
+	}, name)
+}
+
 func (j *job) nameKey(name string) nameKey {
-	return nameKey{j.parent, strings.ToUpper(name)}
+	return nameKey{j.parent, foldName(name)}
 }
 
 // Reserve the name, returning the first job to claim it in this directory.
@@ -401,10 +422,32 @@ func (p *Plan) groupRecovery(first, j *job) {
 	if first.recoveryGroup == 0 {
 		p.recoveryGroups++
 		first.recoveryGroup = p.recoveryGroups
-		first.conflict = true
 	}
 	j.recoveryGroup = first.recoveryGroup
-	j.conflict = true
+}
+
+type targetConflict struct {
+	existing entryKind
+	jobs     []*job
+}
+
+// Reuse the reservation's first job so parent aliases and case variants
+// are grouped exactly as they were during preflight.
+func (j *job) groupTarget(first *job, existing entryKind) {
+	if first == nil {
+		if existing == 0 {
+			return
+		}
+		j.targetGroup = &targetConflict{}
+	} else {
+		if first.targetGroup == nil {
+			first.targetGroup = &targetConflict{jobs: []*job{first}}
+		}
+		j.targetGroup = first.targetGroup
+	}
+	g := j.targetGroup
+	g.existing |= existing
+	g.jobs = append(g.jobs, j)
 }
 
 // A renamed ciphertext still carries its original token in the file header.
@@ -420,16 +463,38 @@ type conflictPrompt struct {
 	title, heading, advice, list string
 }
 
-func (p *Plan) conflictPrompt() conflictPrompt {
-	if p.recoveryGroups == 0 {
-		return conflictPrompt{
-			title:   "发现同名目标",
-			heading: fmt.Sprintf("有 %d 项可能重名", len(p.Conflicts)),
-			advice:  "已有文件和文件夹不会被覆盖。可跳过冲突项，或取消整批。",
-			list:    strings.Join(p.Conflicts, "\r\n"),
-		}
+func (g *targetConflict) appendLines(lines []string, number int) []string {
+	header := fmt.Sprintf("第 %d 组　", number)
+	if g.existing&existingFile != 0 {
+		header += "【已有文件】"
 	}
+	if g.existing&existingDir != 0 {
+		header += "【已有文件夹】"
+	}
+	if len(g.jobs) > 1 {
+		header += "【同批重名】"
+	}
+	first := g.jobs[0]
+	label := "目标　"
+	if first.Action == Decrypt {
+		label = "恢复目标　"
+	}
+	lines = append(lines, header, label+first.target)
+	name := filepath.Base(first.target)
+	for _, j := range g.jobs {
+		line := "来源　" + j.Path
+		if other := filepath.Base(j.target); other != name {
+			line += "　（目标名 " + other + "）"
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+func (p *Plan) conflictPrompt() conflictPrompt {
 	groups := make([][]string, p.recoveryGroups+1)
+	var targets []string
+	count := 0
 	for _, j := range p.jobs {
 		if n := j.recoveryGroup; n != 0 {
 			path := j.Path
@@ -437,8 +502,18 @@ func (p *Plan) conflictPrompt() conflictPrompt {
 				path = "【已有密文】" + path
 			}
 			groups[n] = append(groups[n], path)
-		} else if j.conflict {
-			groups[0] = append(groups[0], j.target)
+		}
+		if g := j.targetGroup; g != nil && g.jobs[0] == j {
+			count++
+			targets = g.appendLines(targets, p.recoveryGroups+count)
+		}
+	}
+	if p.recoveryGroups == 0 {
+		return conflictPrompt{
+			title:   "发现同名目标",
+			heading: fmt.Sprintf("有 %d 组目标冲突，涉及 %d 项", count, len(p.Conflicts)),
+			advice:  "已有文件和文件夹不会被覆盖。可跳过整组，或取消整批。",
+			list:    strings.Join(targets, "\r\n"),
 		}
 	}
 	var lines []string
@@ -446,9 +521,9 @@ func (p *Plan) conflictPrompt() conflictPrompt {
 		lines = append(lines, fmt.Sprintf("第 %d 组", i))
 		lines = append(lines, groups[i]...)
 	}
-	if len(groups[0]) > 0 {
+	if len(targets) > 0 {
 		lines = append(lines, "其他同名目标")
-		lines = append(lines, groups[0]...)
+		lines = append(lines, targets...)
 	}
 	return conflictPrompt{
 		title:   "加密前发现恢复名冲突",
@@ -458,31 +533,45 @@ func (p *Plan) conflictPrompt() conflictPrompt {
 	}
 }
 
-type directoryIndex map[string]map[string]bool
+type entryKind uint8
 
-func (index directoryIndex) exists(path string) (bool, error) {
+const (
+	existingFile entryKind = 1 << iota
+	existingDir
+)
+
+func kindOf(dir bool) entryKind {
+	if dir {
+		return existingDir
+	}
+	return existingFile
+}
+
+type directoryIndex map[string]map[string]entryKind
+
+func (index directoryIndex) lookup(path string) (entryKind, error) {
 	parent := filepath.Dir(path)
 	if _, ok := index[parent]; !ok {
 		names, err := os.ReadDir(parent)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
-		index[parent] = make(map[string]bool, len(names))
+		index[parent] = make(map[string]entryKind, len(names))
 		for _, n := range names {
-			index[parent][strings.ToUpper(n.Name())] = true
+			index[parent][foldName(n.Name())] |= kindOf(n.IsDir())
 		}
 	}
-	if index[parent][strings.ToUpper(filepath.Base(path))] {
-		return true, nil
+	if kind := index[parent][foldName(filepath.Base(path))]; kind != 0 {
+		return kind, nil
 	}
-	_, err := os.Lstat(path) // includes short name aliases on Windows
+	st, err := os.Lstat(path) // includes short name aliases on Windows
 	if err == nil {
-		return true, nil
+		return kindOf(st.IsDir()), nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return false, err
+		return 0, err
 	}
-	return false, nil
+	return 0, nil
 }
 
 // Validate all proposed recovery names without touching their source paths.
@@ -515,11 +604,11 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 					return nil, fmt.Errorf("%s：%w", e.Path, err)
 				}
 				path := sibling(e.Path, s)
-				exists, err := index.exists(path)
+				existing, err := index.lookup(path)
 				if err != nil {
 					return nil, err
 				}
-				if exists || proposed.reserve(j, s) != nil {
+				if existing != 0 || proposed.reserve(j, s) != nil {
 					return nil, fmt.Errorf("新名称与已有或计划名称冲突：%s", path)
 				}
 				name = s
@@ -533,21 +622,20 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 			}
 		} else {
 			name, j.problem = e.recoveryName(k)
+			if e.Dir && errors.Is(j.problem, badName) {
+				j.problem = fmt.Errorf("%w。%s", j.problem, legacyDirHint)
+			}
 		}
 		if j.problem != nil {
 			continue
 		}
 		j.target = sibling(e.Path, name)
-		exists, err := index.exists(j.target)
+		existing, err := index.lookup(j.target)
 		if err != nil {
 			j.problem = err
 			continue
 		}
-		previous := targets.reserve(j, name)
-		if previous != nil {
-			previous.conflict = true
-		}
-		j.conflict = j.conflict || exists || previous != nil
+		j.groupTarget(targets.reserve(j, name), existing)
 	}
 	// Match existing ciphertext only against this batch's new encryptions.
 	// Do this after indexing all plaintexts so order doesn't matter. A failed
@@ -577,12 +665,10 @@ func (b *Batch) prepare(ctx context.Context, k *Key, action Direction, short map
 	for i := len(plan.jobs) - 1; i >= 0; i-- {
 		j := plan.jobs[i]
 		if parent := byEntry[j.parent]; parent != nil {
-			j.parentConflict = parent.conflict || parent.parentConflict
+			j.parentConflict = parent.hasConflict() || parent.parentConflict
 		}
-		if j.recoveryGroup != 0 {
+		if j.hasConflict() {
 			plan.Conflicts = append(plan.Conflicts, j.Path)
-		} else if j.conflict {
-			plan.Conflicts = append(plan.Conflicts, j.target)
 		}
 		if len(proposed) != 0 && j.target != "" && proposed.lookup(j, j.nameKey(filepath.Base(j.target))) != nil {
 			return nil, fmt.Errorf("与计划名称冲突：%s", j.target)

@@ -92,8 +92,41 @@ func TestV102Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.3 converter, key 00..1f, chunks 8/8/2.
+func TestV103Compatibility(t *testing.T) {
+	const folder = "yx-VEpYjbLADnYCLFT-IjbHJ_BYRSAC1MAC2iGuyrP9-bsd9Q"
+	const file = "yx-N97z9YZo50gRnefKpfc8-X8WkYWbNnuV5tnsVU5ST_uhM7aV-YU.yinxia"
+	const data = "WUlOWElBDQoB/K/woECis/jyWGvRnbcYUQAAAAgAAAAAAAAAEj15eC1OOTd6OVlabzUwZ1JuZWZLcGZjOC1YOFdrWVdiTm51VjV0bnNWVTVTVF91aE03YVYtWVUueWlueGlhXF9j/toXRWKTh5SARZfBUXUZqzq8k8zd1Q8jmYc2DQL9QxPg3G1MpM+inw+bjteGjowfN0QFVkq1hhkVpInt9a7d"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "资料\r\n摘要.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "资料", "摘要.txt") || string(read(t, path)) != "v103\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
-	const name = "yx-quarterly-operations-review-2026-release-notes"
+	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
+		t.Run(name, func(t *testing.T) {
+			checkLegacyDirectoryRescan(t, name)
+		})
+	}
+}
+
+func checkLegacyDirectoryRescan(t *testing.T, name string) {
+	t.Helper()
 	k := newKey()
 	dir := t.TempDir()
 	token, err := k.encodeName(name, true)
@@ -116,6 +149,17 @@ func TestLegacyShortDirectoryRescan(t *testing.T) {
 	if _, mixed := b.choice(); !mixed || b.CipherDirs != 1 || b.Plain != 1 {
 		t.Fatal(b)
 	}
+	again := run(t, prepare(t, b, k, Decrypt, nil), k, Options{}, Summary{Failed: 1, Skipped: 1})
+	failed := again[1]
+	if failed.Status != Failure || failed.Path != restored || failed.Published || failed.Target != "" ||
+		only(t, dir) != restored || string(read(t, only(t, restored))) != "restored" {
+		t.Fatal(again)
+	}
+	for _, text := range []string{"【失败】", badName.Error(), "若", "旧版", "核对", "恢复成功记录", "确认已恢复后", "普通目录名", "勿改动尚未解密的目录"} {
+		if !strings.Contains(failed.line(), text) {
+			t.Errorf("missing %q in %s", text, failed.line())
+		}
+	}
 	ordinary := filepath.Join(dir, "核对后")
 	if err := os.Rename(restored, ordinary); err != nil {
 		t.Fatal(err)
@@ -124,6 +168,30 @@ func TestLegacyShortDirectoryRescan(t *testing.T) {
 	auto(t, k, only(t, dir), 2, 0)
 	if string(read(t, filepath.Join(ordinary, "child.txt"))) != "restored" {
 		t.Fatal("ordinary name round trip")
+	}
+}
+
+func TestWrongKeyDirectoryRescan(t *testing.T) {
+	k, wrong := newKey(), newKey()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "相册")
+	sample(t, filepath.Join(root, "照片"), []byte("photo"))
+	auto(t, k, root, 2, 0)
+	folder := only(t, dir)
+	file := only(t, folder)
+	raw := read(t, file)
+	log := run(t, prepare(t, scan(t, folder), wrong, Decrypt, nil), wrong, Options{}, Summary{Failed: 2})
+	if log[1].Published || log[1].Target != "" || !strings.HasPrefix(log[1].Detail, badName.Error()) ||
+		!strings.Contains(log[1].Detail, "若") || !strings.Contains(log[1].Detail, "勿改动尚未解密的目录") ||
+		strings.Contains(log[1].Detail, "目录名已恢复") || log[0].Detail != badName.Error() {
+		t.Fatal(log)
+	}
+	if only(t, dir) != folder || only(t, folder) != file || !bytes.Equal(read(t, file), raw) {
+		t.Fatal("wrong key changed encrypted tree")
+	}
+	auto(t, k, folder, 2, 0)
+	if string(read(t, only(t, root))) != "photo" {
+		t.Fatal("correct key could not restore tree")
 	}
 }
 

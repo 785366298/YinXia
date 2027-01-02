@@ -60,14 +60,14 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 			r.Status, r.Detail = Skipped, "所在文件夹重名，保留全部内容"
 			if j.problem != nil {
 				r.Detail += "。" + j.problem.Error()
-			} else if j.conflict {
+			} else if j.hasConflict() {
 				r.Detail += "。" + j.conflictDetail()
 			}
 		case j.problem == errStageName || j.problem == errCipherLikeName:
 			r.Status, r.Detail = Skipped, j.problem.Error()
 		case j.problem != nil:
 			err = j.problem
-		case j.conflict:
+		case j.hasConflict():
 			r.Status, r.Detail = Skipped, j.conflictDetail()
 		case blocked[j.Entry]:
 			r.Status, r.Detail = Skipped, "内部有失败、冲突或保留名称，保留文件夹原名"
@@ -87,7 +87,7 @@ func (p *Plan) run(ctx context.Context, k *Key, opt Options) (Summary, error) {
 		} else if err != nil {
 			r.Status, r.Detail = Failure, err.Error()
 		}
-		if r.Status == Failure || j.problem != nil || j.conflict || blocked[j.Entry] {
+		if r.Status == Failure || j.problem != nil || j.hasConflict() || blocked[j.Entry] {
 			blocked[j.parent] = true
 		}
 		switch r.Status {
