@@ -220,6 +220,31 @@ func TestV107Compatibility(t *testing.T) {
 	}
 }
 
+// Captured with the unmodified v1.0.8 converter, key 00..1f, chunks 8/8/2.
+func TestV108Compatibility(t *testing.T) {
+	const folder = "yx-iK-sAHEuCdHQKyBjEU0Eu3yfV-2Ju_TPD1JtGnDA_R4p_g"
+	const file = "yx-mZw3q3nGc3mR3Fa2owlGJ4GA9qncmdc40ZTGC2aF_ynQ6gEpLog.yinxia"
+	const data = "WUlOWElBDQoBUObkIlUzT+63NScIh8HnOgAAAAgAAAAAAAAAEj15eC1tWnczcTNuR2MzbVIzRmEyb3dsR0o0R0E5cW5jbWRjNDBaVEdDMmFGX3luUTZnRXBMb2cueWlueGlhqy+i4yWu446+dKdZD/HDZgGU4v3O1KVwuROXDOiCbrtrRvs8Glyvu9BbVLEzeiXRSy2N5A1Ure4h8SHiUN0fbnZH"
+	k := new(Key)
+	for i := range k {
+		k[i] = byte(i)
+	}
+	if got := k.decodeLines(folder + "\n" + file); got != "样卷\r\n方向.txt" {
+		t.Fatal(got)
+	}
+	raw, err := base64.StdEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	sample(t, filepath.Join(dir, folder, file), raw)
+	auto(t, k, only(t, dir), 2, 0)
+	path := only(t, only(t, dir))
+	if path != filepath.Join(dir, "样卷", "方向.txt") || string(read(t, path)) != "v108\x00合成数据\n" {
+		t.Fatal(path)
+	}
+}
+
 func TestLegacyShortDirectoryRescan(t *testing.T) {
 	for _, name := range []string{"yx-quarterly-operations-review-2026-release-notes", "yx-" + strings.Repeat("中", 13)} {
 		t.Run(name, func(t *testing.T) {

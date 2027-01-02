@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"runtime"
@@ -25,35 +26,41 @@ func TestWindowsUIStructures(t *testing.T) {
 
 // Keep the parent hidden. Use only synthetic paths and an in-memory key, and
 // drive the same controls, worker callbacks and queue as the interactive UI.
-func TestWindowsWorkspace(t *testing.T) {
+func newTestWorkspace(t *testing.T) (*application, func()) {
+	t.Helper()
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
+	t.Cleanup(runtime.UnlockOSThread)
 	initLists()
 	h, _, err := createWindow.Call(0, uintptr(unsafe.Pointer(wide("STATIC"))), 0, windowStyle, 0, 0, 900, 640, 0, 0, 0, 0)
 	if h == 0 {
 		t.Fatal(err)
 	}
 	a := application{view: view{h: h}, key: newKey()}
-	defer a.key.wipe()
-	defer a.release()
-	defer destroy.Call(h)
 	a.queue.window, a.shutdown = context.WithCancel(t.Context())
 	a.queue.wake = func() error { return nil }
-	defer func() {
+	t.Cleanup(func() {
 		a.shutdown()
 		a.workers.Wait()
-	}()
+		destroy.Call(h)
+		a.release()
+		a.key.wipe()
+	})
 	a.workspace()
 	flush := func() {
 		a.workers.Wait()
 		a.queue.drain()
 	}
+	return &a, flush
+}
+
+func TestWindowsWorkspace(t *testing.T) {
+	a, flush := newTestWorkspace(t)
 	checked := func(h uintptr) bool { return send(h, 0xf0, 0, 0) == 1 }
 	enabled := func(h uintptr) bool {
 		on, _, _ := user.NewProc("IsWindowEnabled").Call(h)
 		return on != 0
 	}
-	locked, _, _ := user.NewProc("GetDlgItem").Call(h, idFileNames)
+	locked, _, _ := user.NewProc("GetDlgItem").Call(a.h, idFileNames)
 	if !checked(locked) || enabled(locked) || !checked(a.folderCheck) || !enabled(a.folderCheck) ||
 		!checked(a.radioEncrypt) || checked(a.radioDecrypt) || !strings.Contains(get(a.keyLabel), a.key.fingerprint()) {
 		t.Fatal("incorrect initial controls")
@@ -125,6 +132,53 @@ func TestWindowsWorkspace(t *testing.T) {
 	if get(a.log) != "" || get(a.input) != "" || get(a.output) != "" {
 		t.Fatal("clear log or names")
 	}
+}
+
+func TestWindowsManualDirection(t *testing.T) {
+	manualDirectionCases(t, func(t *testing.T, want Direction, queued, selectFirst bool) {
+		a, flush := newTestWorkspace(t)
+		a.command(idDecrypt)
+		a.command(idClearRows)
+		if a.manual != 0 || send(a.radioEncrypt, 0xf0, 0, 0) != 1 {
+			t.Fatal("clear did not restore automatic mode")
+		}
+		path := oppositeSample(t, a.key, want)
+		before := read(t, path)
+		set(a.pathBox, path)
+		if queued {
+			if !a.enterPath() {
+				t.Fatal("enter path")
+			}
+			flush()
+		}
+		selectID := uintptr(idEncrypt)
+		if want == Decrypt {
+			selectID = idDecrypt
+		}
+		if selectFirst {
+			a.command(selectID)
+		}
+		send(a.folderCheck, 0xf1, 0, 0)
+		a.command(idFolderNames)
+		if !selectFirst {
+			// Select while a queued preview may still be in flight.
+			a.command(selectID)
+		}
+		flush()
+		if a.manual != want || send(a.radioEncrypt, 0xf0, 0, 0) != flag(want == Encrypt) ||
+			send(a.radioDecrypt, 0xf0, 0, 0) != flag(want == Decrypt) {
+			t.Fatal("preview changed selection", a.manual)
+		}
+		a.command(idExecute)
+		flush()
+		if get(a.pathBox) != "" || len(a.rows) != 1 || a.rows[0] != (fileRow{path, Skipped}) ||
+			!strings.Contains(get(a.log), "本次"+want.verb()) || a.manual != 0 {
+			t.Fatal("unexpected execution or reset", a.rows, a.manual, get(a.log))
+		}
+		if only(t, filepath.Dir(path)) != path || !bytes.Equal(read(t, path), before) {
+			t.Fatal("opposite-direction source changed")
+		}
+	})
 }
 
 // Exercise an actual system Rich Edit control without showing a window,

@@ -39,11 +39,16 @@ func TestUIPathAndQueue(t *testing.T) {
 }
 
 func TestUIDirection(t *testing.T) {
+	if d, mixed := Direction(0).resolve(nil); d != Encrypt || mixed {
+		t.Fatal("empty preview", d, mixed)
+	}
 	for _, tc := range []struct {
 		b     Batch
 		want  Direction
 		mixed bool
 	}{
+		{Batch{Plain: 1}, Encrypt, false},
+		{Batch{Cipher: 1}, Decrypt, false},
 		{Batch{Plain: 1, Cipher: 3}, Decrypt, true},
 		{Batch{Plain: 2, Cipher: 1}, Encrypt, true},
 		{Batch{PlainDirs: 1, Cipher: 1}, Encrypt, true},
@@ -51,10 +56,99 @@ func TestUIDirection(t *testing.T) {
 		{Batch{CipherDirs: 1}, Decrypt, false},
 		{Batch{CipherDirs: 1, Plain: 2, keepDirs: true}, Encrypt, false},
 	} {
-		if d, mixed := tc.b.choice(); d != tc.want || mixed != tc.mixed {
-			t.Error(tc, d, mixed)
+		for _, manual := range []Direction{0, Encrypt, Decrypt} {
+			want := tc.want
+			if manual != 0 {
+				want = manual
+			}
+			if d, mixed := manual.resolve(&tc.b); d != want || mixed != tc.mixed {
+				t.Error(tc, manual, d, mixed)
+			}
 		}
 	}
+}
+
+func manualDirectionCases(t *testing.T, check func(t *testing.T, want Direction, queued, selectFirst bool)) {
+	for _, want := range []Direction{Encrypt, Decrypt} {
+		for _, tc := range []struct {
+			name                string
+			queued, selectFirst bool
+		}{
+			{"input/select-first", false, true},
+			{"input/toggle-first", false, false},
+			{"queued/select-first", true, true},
+			{"queued/toggle-first", true, false},
+		} {
+			t.Run(want.verb()+"/"+tc.name, func(t *testing.T) {
+				check(t, want, tc.queued, tc.selectFirst)
+			})
+		}
+	}
+}
+
+// Automatic selection must disagree with the requested action in every case.
+func oppositeSample(t *testing.T, key *Key, want Direction) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := sample(t, filepath.Join(dir, "方向.txt"), []byte("合成样本"))
+	if want == Encrypt {
+		auto(t, key, path, 1, 0)
+		path = only(t, dir)
+	}
+	return path
+}
+
+func TestUIManualDirection(t *testing.T) {
+	manualDirectionCases(t, func(t *testing.T, want Direction, queued, selectFirst bool) {
+		key := newKey()
+		path := oppositeSample(t, key, want)
+		before := read(t, path)
+		var rows fileRows
+		enter := func() {
+			p, err := enteredPath(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows.add([]string{p})
+		}
+		if queued {
+			enter()
+		}
+		var manual Direction
+		if selectFirst {
+			manual = want
+		}
+		// Unchecking folder names triggers a preview, even with no waiting rows.
+		var preview *Batch
+		if paths, _ := rows.waiting(); len(paths) > 0 {
+			preview = scan(t, paths...)
+			preview.keepDirs = true
+		}
+		shown, mixed := manual.resolve(preview)
+		if mixed || selectFirst && shown != want {
+			t.Fatal("preview", shown, mixed)
+		}
+		if !selectFirst {
+			manual = want
+		}
+		if !queued {
+			enter()
+		}
+		paths, _ := rows.waiting()
+		b := scan(t, paths...)
+		b.keepDirs = true
+		if automatic, _ := b.choice(); automatic == want {
+			t.Fatal("sample agrees with manual direction")
+		}
+		action, mixed := manual.resolve(b)
+		if action != want || mixed {
+			t.Fatalf("execute got %v, want %v, mixed %v", action, want, mixed)
+		}
+		run(t, prepare(t, b, key, action, nil), key, Options{}, Summary{Skipped: 1})
+		if only(t, filepath.Dir(path)) != path || !bytes.Equal(read(t, path), before) {
+			t.Fatal("opposite-direction source changed")
+		}
+	})
 }
 
 func TestKeepDirectoriesRoundTrip(t *testing.T) {

@@ -228,6 +228,7 @@ func (a *application) command(id uintptr) {
 		a.removeSelected()
 	case idClearRows:
 		a.rows = nil
+		a.manual = 0
 		set(a.pathBox, "")
 		a.listChanged()
 	case idCopyLog, idCopy:
@@ -346,8 +347,8 @@ func (a *application) preview() {
 	a.stopPreview()
 	paths, _ := a.rows.waiting()
 	if len(paths) == 0 {
-		a.manual = 0
-		a.syncRadio(Encrypt)
+		d, _ := a.manual.resolve(nil)
+		a.syncRadio(d)
 		set(a.status, waitingText)
 		return
 	}
@@ -370,10 +371,8 @@ func (a *application) preview() {
 				set(a.status, "识别失败，请核对路径")
 				return
 			}
-			d, mixed := b.choice()
-			if a.manual == 0 {
-				a.syncRadio(d)
-			}
+			d, mixed := a.manual.resolve(b)
+			a.syncRadio(d)
 			msg := fmt.Sprintf("待处理 %d 项", len(paths))
 			if mixed {
 				msg += "　明密混合，执行时请选择方向"
@@ -461,10 +460,7 @@ func (a *application) processBatch(ctx context.Context, k *Key, paths []string, 
 	if err != nil {
 		return "", err
 	}
-	action, mixed := b.choice()
-	if manual != 0 {
-		action = manual
-	}
+	action, mixed := manual.resolve(b)
 	if mixed {
 		if err := q.ask(ctx, func() {
 			a.syncRadio(action)

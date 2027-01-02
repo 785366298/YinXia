@@ -12,6 +12,19 @@ const (
 	working Status = "处理中"
 )
 
+// A nil batch means the preview has no waiting rows yet. A manual choice
+// still applies to a path in the input box. Mixed batches always need a prompt.
+func (manual Direction) resolve(b *Batch) (Direction, bool) {
+	d, mixed := Encrypt, false
+	if b != nil {
+		d, mixed = b.choice()
+	}
+	if manual != 0 {
+		d = manual
+	}
+	return d, mixed
+}
+
 // An entered path must identify a specific object. In particular, an empty
 // field or "." must never turn into a request to process the working tree.
 func enteredPath(text string) (string, error) {
